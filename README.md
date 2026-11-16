@@ -51,3 +51,45 @@ FOTA (Note: you need a binary provided by CTHINGS.CO):
 
 ## Usage with MQTT
 For MQTT examples go to [wmb-controller-mqtt](https://github.com/cthings-co/wmb-controller-mqtt)
+
+
+## Protocol v2 and Open Join reset
+
+Version 2.0 defaults to protocol v2. To send diagnostics to older firmware:
+
+```sh
+python -m wmbc --dst-addr 22 --protocol-version 1 --cmd diag
+```
+
+To clear a commissioned device's radio configuration and re-enable Open Join:
+
+```sh
+python -m wmbc --dst-addr 22 --protocol-version 2 --cmd network_reset
+```
+
+This requires Open Join firmware on both host and radio and a commissioning
+proxy configured with the matching private provisioning key. The command clears
+**all radio settings**, including keys, radio role, network/channel and node
+address. Host Modbus ports, periodic jobs, application role and antenna choice
+are retained. An ACK means accepted; erasure and restart happen afterwards.
+The device leaves its old network. Commission it again, then use its new node
+address. A lost ACK does not prove that no reset occurred. This command cannot
+reach a device that is already off the network; use the local commissioning
+service path in that case.
+
+The Python API exposes the same selection:
+
+```python
+WMBController(cmd="network_reset", dst_addr=22, protocol_version=2)
+```
+
+This feature branch depends on the matching `mbproto` feature commit, pinned in
+`pyproject.toml` so source installs and PR CI use the tested schema. Before a
+package release, publish mbproto 2.0.0 and replace that VCS dependency with the
+released package constraint. Version selection is explicit, not negotiated.
+
+Run offline command/CLI tests with:
+
+```sh
+poetry run python -m unittest discover -s tests -v
+```

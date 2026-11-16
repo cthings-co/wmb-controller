@@ -44,7 +44,7 @@ class WMBController():
         self._modbus_cfg_idx = kwargs.get("modbus_cfg_idx")
         self._polling_only = self._cmd_type is None
 
-        self._mbproto = MBProto()
+        self._mbproto = MBProto(protocol_version=kwargs.get("protocol_version", 2))
         # Provide default sink_ids if not provided in init
         if (self._sink_ids is None):
             self._sink_ids = ["sink0", "sink1"]
@@ -57,6 +57,8 @@ class WMBController():
 
         if self._cmd_type == "reset":
             self._payload_coded = self._mbproto.create_device_reset()
+        elif self._cmd_type == "network_reset":
+            self._payload_coded = self._mbproto.create_network_reset()
         elif self._cmd_type == "diag":
             self._payload_coded = self._mbproto.create_diagnostics()
         elif self._cmd_type == "dev_mode":

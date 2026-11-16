@@ -20,7 +20,7 @@ async def main():
         '--cmd',
         required=False,
         type=str,
-        choices=['reset', 'diag', 'dev_mode', 'ant_cfg', 'port_cfg', 'modbus_1s', 'modbus_p'],
+        choices=['reset', 'network_reset', 'diag', 'dev_mode', 'ant_cfg', 'port_cfg', 'modbus_1s', 'modbus_p'],
         help='Command Types'
     )
     parser.add_argument(
@@ -67,6 +67,10 @@ async def main():
             required=False,
             type=int,
             help='Interval for periodic modbus frame'
+    )
+    parser.add_argument(
+        '--protocol-version', type=int, choices=[1, 2], default=2,
+        help='Protocol version; use 1 for older firmware (network_reset requires 2)'
     )
     args = parser.parse_args()
     args_dict = vars(args)
