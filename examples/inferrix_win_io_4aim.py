@@ -7,7 +7,6 @@ from mbproto.mb_protocol_iface import MBProto
 from google.protobuf.json_format import MessageToJson
 from pymodbus.client import ModbusFrameGenerator
 from pymodbus.framer import FramerType
-from wmbc.wmbc import WMBController
 
 logging.basicConfig(level=logging.INFO)
 
@@ -73,10 +72,14 @@ async def main():
             required=False,
             type=int,
             default=20,
-            help='Period in seconds'
+            help='Polling period in seconds (must be positive)'
     )
 
+    parser.add_argument('--protocol-version', type=int, choices=(1, 2, 3), default=3,
+                        help='One-shot protocol version (select 1 or 2 for older WMB firmware)')
     args = parser.parse_args()
+    if args.period <= 0:
+        parser.error("--period must be positive")
     args_dict = vars(args)
 
     generator = ModbusFrameGenerator(framer=FramerType.RTU, slave=args_dict.get('modbus_addr'))
@@ -85,6 +88,8 @@ async def main():
     args_dict.update({'cmd':"modbus_1s", 'modbus_frame':read_regs_frame})
     callback_args_dict = {}
     callback_args_dict.update({'modbus_addr': args_dict['modbus_addr'], 'volt_range': args_dict['volt_range']})
+
+    from wmbc.wmbc import WMBController
 
     WMBC = WMBController(**args_dict)
     WMBC.initialize_sink()

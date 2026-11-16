@@ -5,7 +5,6 @@ import json
 import mbproto.mb_protocol_pb2 as mb_protocol
 from mbproto.mb_protocol_iface import MBProto
 from google.protobuf.json_format import MessageToJson
-from wmbc.wmbc import WMBController
 
 logging.basicConfig(level=logging.INFO)
 
@@ -23,13 +22,17 @@ async def main():
             required=False,
             type=int,
             default=20,
-            help='Period in seconds'
+            help='Polling period in seconds (must be positive)'
     )
 
     args = parser.parse_args()
+    if args.period <= 0:
+        parser.error("--period must be positive")
     args_dict = vars(args)
 
     args_dict.update({'cmd':"diag"})
+
+    from wmbc.wmbc import WMBController
 
     WMBC = WMBController(**args_dict)
     WMBC.initialize_sink()

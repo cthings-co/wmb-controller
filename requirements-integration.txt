@@ -1,0 +1,3 @@
+mbproto==2.0.0
+# Use the reviewed wsctrl revision until its release is available on PyPI.
+wsctrl @ git+https://github.com/cthings-co/wsctrl.git@d91e648a0a028a45f02be098b791aa6555da9ac1
