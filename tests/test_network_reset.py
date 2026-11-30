@@ -58,6 +58,24 @@ class NetworkResetTests(unittest.TestCase):
             controller.WMBController(cmd='network_reset', dst_addr=22, protocol_version=1)
         self.assertFalse(FakeSink.instances[-1].sent)
 
+    def test_reset_requires_unicast_before_constructing_sink(self):
+        for address in (None, True, -1, 0, 0x80000000, 0x80FFFFFF,
+                        0xFFFFFFFE, 0xFFFFFFFF, (1 << 32) + 22):
+            with self.subTest(address=address), self.assertRaises(ValueError):
+                controller.WMBController(cmd='network_reset', dst_addr=address)
+        self.assertFalse(FakeSink.instances)
+        for address in (1, 0x7FFFFFFF, 0x81000000, 0xFFFFFFFD):
+            controller.WMBController(cmd='network_reset', dst_addr=address)
+            self.assertEqual(FakeSink.instances[-1].args[0], address)
+
+    def test_cli_rejects_missing_or_invalid_reset_destination(self):
+        for extra in ([], ['--dst-addr', '4294967296']):
+            with patch.object(sys, 'argv', ['wmbc', '--cmd', 'network_reset'] + extra):
+                with patch('sys.stderr'), self.assertRaises(SystemExit) as error:
+                    asyncio.run(cli.main())
+                self.assertEqual(error.exception.code, 2)
+        self.assertFalse(FakeSink.instances)
+
     def test_cli_forwards_command_and_version(self):
         calls = []
 
@@ -82,6 +100,7 @@ class NetworkResetTests(unittest.TestCase):
         self.assertEqual(calls[0]['cmd'], 'network_reset')
         self.assertEqual(calls[0]['dst_addr'], 22)
         self.assertEqual(calls[1]['protocol_version'], 1)
+        self.assertEqual(calls[1]['dst_addr'], 21)
 
 
 if __name__ == '__main__':
