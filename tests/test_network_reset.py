@@ -31,6 +31,7 @@ class FakeBus:
         self.sent = []
         self.routes = []
         self.started = set()
+        self.config_results = {}
         self.gateway_result = GatewayResult.GW_RES_OK
         self.inject = None
 
@@ -38,10 +39,18 @@ class FakeBus:
         def route(name):
             sink = types.SimpleNamespace(
                 send_data=lambda *args: self.gateway_send(name, *args),
-                write_config=lambda config: self.started.add(name) if config["started"]
-                else self.started.discard(name))
+                write_config=lambda config: self.write_config(name, config))
             return types.SimpleNamespace(sink_id=name, sink=sink)
         return [route(name) for name in self.available]
+
+    def write_config(self, name, config):
+        result = self.config_results.get(name, GatewayResult.GW_RES_OK)
+        if result == GatewayResult.GW_RES_OK:
+            if config["started"]:
+                self.started.add(name)
+            else:
+                self.started.discard(name)
+        return result
 
     def gateway_send(self, name, dst, src_ep, dst_ep, qos, delay, payload, unack, hop_limit):
         assert (dst, src_ep, dst_ep, qos, delay, unack, hop_limit) == (22, 77, 66, 0, 0, False, 15)
@@ -140,6 +149,25 @@ class NetworkResetTests(unittest.TestCase):
                     client = controller.WMBController(cmd="diag", dst_addr=address, sink_ids=["custom"])
                     client.send_command()
                     self.assertEqual(send.call_args.args[2], address)
+
+    def test_sink_state_rejection_and_recovery(self):
+        client = controller.WMBController(cmd="diag", dst_addr=22, sink_ids=["left", "right"])
+        gateway = client._client._gateway
+        gateway.available = ("left", "right")
+        gateway.config_results["right"] = GatewayResult.GW_RES_INVALID_SINK_STATE
+        with self.assertRaisesRegex(RuntimeError, r"start.*right.*GW_RES_INVALID_SINK_STATE"):
+            client.initialize_sink()
+        self.assertEqual(gateway.started, {"left"})
+        gateway.config_results.clear()
+        client.initialize_sink()
+        self.assertEqual(gateway.started, {"left", "right"})
+        gateway.config_results["right"] = GatewayResult.GW_RES_ACCESS_DENIED
+        with self.assertRaisesRegex(RuntimeError, r"stop.*right.*GW_RES_ACCESS_DENIED"):
+            client.deinitialize_sink()
+        self.assertEqual(gateway.started, {"right"})
+        gateway.config_results.clear()
+        client.deinitialize_sink()
+        self.assertFalse(gateway.started)
 
     def test_missing_diagnostic_route_fails_before_waiting_and_recovers(self):
         client = controller.WMBController(cmd="diag", dst_addr=22, sink_ids=["absent", "left"])
@@ -587,6 +615,23 @@ class NetworkResetTests(unittest.TestCase):
         self.assertEqual(error.exception.code, 2)
         self.assertIn("--dst-addr", stderr.getvalue())
         self.assertIsNone(controller.Gateway._instance)
+
+    def test_cli_stops_before_transmitting_when_sink_start_fails(self):
+        gateway = FakeGateway()
+        argv = ["wmbc", "--cmd", "diag", "--dst-addr", "22", "--sink-id", "custom"]
+        failures = [GatewayResult.GW_RES_INVALID_SINK_STATE, OSError("bus disconnected")]
+        with (patch.object(controller.Gateway, "_instance", gateway),
+              patch.object(sys, "argv", argv), patch.object(controller.WMBController, "run") as run,
+              patch.object(gateway, "write_config", side_effect=failures)):
+            for reason in ("GW_RES_INVALID_SINK_STATE", "bus disconnected"):
+                with self.subTest(reason=reason), patch("sys.stderr", new_callable=StringIO) as stderr:
+                    with self.assertRaises(SystemExit) as error:
+                        asyncio.run(cli.main())
+                    self.assertEqual(error.exception.code, 1)
+                    self.assertIn("custom", stderr.getvalue())
+                    self.assertIn(reason, stderr.getvalue())
+        run.assert_not_awaited()
+        self.assertFalse(gateway.sent)
 
     def test_cli_forwards_command_and_version(self):
         calls = []

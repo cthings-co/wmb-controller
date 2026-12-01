@@ -87,13 +87,13 @@ async def main():
     args_dict = vars(args)
 
     # The gateway extension opens the system bus on import.
-    from wmbc.wmbc import WMBController
+    from wmbc.wmbc import SinkCtrlNoComms, WMBController
 
     try:
         WMBC = WMBController(**args_dict)
         WMBC.initialize_sink()
         await WMBC.run()
-    except (ValueError, RuntimeError, TimeoutError) as error:
+    except (ValueError, RuntimeError, TimeoutError, SinkCtrlNoComms) as error:
         parser.exit(1, f"{error}\n")
 
 if __name__ == "__main__":
