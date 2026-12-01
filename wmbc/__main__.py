@@ -1,6 +1,6 @@
 import argparse
 import asyncio
-from wmbc.wmbc import WMBController
+from wmbc.wmbc import WMBController, validate_network_reset_destination
 
 async def main():
     """
@@ -13,8 +13,7 @@ async def main():
         '--dst-addr',
         required=False,
         type=int,
-        default=21,
-        help='Destination address'
+        help='Destination node address (required for network_reset, otherwise defaults to 21)'
     )
     parser.add_argument(
         '--cmd',
@@ -73,6 +72,13 @@ async def main():
         help='Protocol version; use 1 for older firmware (network_reset requires 2)'
     )
     args = parser.parse_args()
+    if args.cmd == 'network_reset':
+        try:
+            validate_network_reset_destination(args.dst_addr)
+        except ValueError as error:
+            parser.error(str(error))
+    elif args.dst_addr is None:
+        args.dst_addr = 21
     args_dict = vars(args)
 
     WMBC = WMBController(**args_dict)

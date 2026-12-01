@@ -67,6 +67,7 @@ To clear a commissioned device's radio configuration and re-enable Open Join:
 python -m wmbc --dst-addr 22 --protocol-version 2 --cmd network_reset
 ```
 
+Supply the device’s unicast node address explicitly for a network reset.
 This requires Open Join firmware on both host and radio and a commissioning
 proxy configured with the matching private provisioning key. The command clears
 **all radio settings**, including keys, radio role, network/channel and node

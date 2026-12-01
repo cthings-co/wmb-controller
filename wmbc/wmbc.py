@@ -20,6 +20,14 @@ def signal_exit(sig, frame):
 signal.signal(signal.SIGINT, signal_exit)
 
 
+def validate_network_reset_destination(address):
+    """Wirepas Dual-MCU API, addressing summary (unicast ranges)."""
+    if not isinstance(address, int) or isinstance(address, bool) or not (
+        1 <= address <= 0x7FFFFFFF or 0x81000000 <= address <= 0xFFFFFFFD
+    ):
+        raise ValueError("network_reset requires an explicit unicast --dst-addr")
+
+
 class WMBController():
     """
     Implementation of WMB controller
@@ -34,6 +42,8 @@ class WMBController():
         self._sink_ids = kwargs.get("sink_ids")
         self._cmd_type = kwargs.get("cmd")
         self._dst_addr = kwargs.get("dst_addr")
+        if self._cmd_type == "network_reset":
+            validate_network_reset_destination(self._dst_addr)
         self._dev_mode = kwargs.get("dev_mode")
         self._ant_cfg = kwargs.get("ant_cfg")
         self._target_port = kwargs.get("target_port")
