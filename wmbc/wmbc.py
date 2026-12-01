@@ -1,6 +1,7 @@
 import asyncio
 from concurrent.futures import Future
-from functools import cached_property
+from functools import cached_property, partial
+from pathlib import Path
 import logging
 from threading import Lock, Thread
 from time import monotonic
@@ -10,9 +11,9 @@ from wirepas_gateway.dbus.sink_manager import DBUS_SINK_PREFIX, Sink
 from wirepas_mesh_messaging import GatewayResultCode
 from wsctrl.exceptions import SinkCtrlNoComms
 from wsctrl.sink_ctrl import Nbor, SinkController, WirepasResponse
-from mbproto import mb_protocol_answers_pb2 as answers
+from mbproto import mb_protocol_answers_pb2 as answers, mb_protocol_pb2 as protocol
 from mbproto.mb_protocol_iface import MBProto
-from wmbc import _is_unicast, validate_command_destination
+from wmbc import _is_unicast, default_protocol_version, validate_command_destination
 from wmbc import validate_network_reset_destination as validate_network_reset_destination
 
 
@@ -461,7 +462,8 @@ class WMBController():
         self._modbus_cfg_idx = kwargs.get("modbus_cfg_idx")
         self._polling_only = self._cmd_type is None
 
-        self._mbproto = MBProto(protocol_version=kwargs.get("protocol_version", 2))
+        default_version = default_protocol_version(self._cmd_type)
+        self._mbproto = MBProto(protocol_version=kwargs.get("protocol_version", default_version))
         if self._polling_only:
             if reply_sink_ids:
                 raise ValueError("--reply-sink-id requires a command")
@@ -487,25 +489,16 @@ class WMBController():
             self._mbproto.stop_bits = int(self._port_cfg[2])
             self._payload_coded = self._mbproto.create_port_config()
         elif self._cmd_type == "modbus_1s":
-            if (self._modbus_file is not None and self._modbus_frame is not None):
+            if self._modbus_file is not None and self._modbus_frame is not None:
                 raise ValueError("Both file and frame defined as payload")
-            elif (self._modbus_file is not None or self._modbus_frame is not None):
-                if (self._modbus_file is not None):
-                    try:
-                        with open(self._modbus_file, 'rb') as f:
-                            self._payload_coded = f.read()
-                    except FileNotFoundError:
-                        raise FileNotFoundError(f"File {self._modbus_file} does not exist!")
-                    except Exception as e:
-                        raise e(f"Unhandled exception")
-                    self._mbproto.target_port = self._target_port
-                    self._payload_coded = self._mbproto.create_modbus_oneshot(self._payload_coded)
-                else:
-                    self._payload_coded = self._modbus_frame
-                    self._mbproto.target_port = self._target_port
-                    self._payload_coded = self._mbproto.create_modbus_oneshot(self._payload_coded)
-            else:
+            if self._modbus_file is not None:
+                self._modbus_frame = Path(self._modbus_file).read_bytes()
+            if self._modbus_frame is None:
                 raise ValueError("No Modbus Payload!")
+            self._modbus_frame = bytes(self._modbus_frame)
+            if len(self._modbus_frame) > 256:
+                raise ValueError("Modbus frame exceeds maximum size of 256 bytes")
+            self._mbproto.target_port = self._target_port
         elif self._cmd_type == "modbus_p":
             if (self._modbus_file is not None and self._modbus_frame is not None):
                 raise ValueError("Both file and frame defined as payload")
@@ -531,20 +524,31 @@ class WMBController():
         else:
             raise ValueError("Unsupported command type!")
 
-        _, _, request = self._mbproto.decode_response(self._payload_coded)
-        self._request_cmd = request.cmd
         if self._cmd_type == "modbus_1s":
-            self._modbus_request_header = request.payload.payload_cmd_frame.modbus_one_shot_frame.modbus_frame[:2]
+            self._request_cmd = protocol.CMD_MODBUS_ONE_SHOT
+        else:
+            _, _, request = self._mbproto.decode_response(self._payload_coded)
+            self._request_cmd = request.cmd
         self._client = CommandSink(self._dst_addr, self.MB_PROTO_SRC_EP,
                                    self.MB_PROTO_DST_EP, sink_ids=self._sink_ids,
-                                   reply_sink_ids=reply_sink_ids, command=(request.version, request.cmd),
+                                   reply_sink_ids=reply_sink_ids, command=(self._mbproto.protocol_version, self._request_cmd),
                                    network_reset=self._cmd_type == "network_reset")
 
-    def _matches_reply(self, payload):
+    def _submission(self):
+        if self._cmd_type != "modbus_1s":
+            return self._payload_coded, self._matches_reply
+        request_id = self._mbproto.new_request_id() if self._mbproto.protocol_version == 3 else None
+        payload = self._mbproto.create_modbus_oneshot(self._modbus_frame, request_id=request_id)
+        return payload, partial(self._matches_reply, request_id=request_id)
+
+    def _matches_reply(self, payload, *, request_id=None):
         valid, _, message = self._mbproto.decode_response(payload)
         if (not valid or message.header != self._mbproto.PROTOCOL_HEADER
                 or message.version != self._mbproto.protocol_version or message.cmd != self._request_cmd):
             return False
+        if self._cmd_type == "modbus_1s" and message.version == 3:
+            if not request_id or message.request_id != request_id:
+                return False
         frame = message.payload.payload_answer_frame
         kind = frame.WhichOneof("answer_frame")
         if kind == "ack_frame":
@@ -556,9 +560,9 @@ class WMBController():
             modbus = frame.modbus_response_frame
             data = modbus.modbus_frame
             if (modbus.modbus_port != self._mbproto.target_port or modbus.configuration_index != 0
-                    or len(self._modbus_request_header) != 2 or len(data) < 4):
+                    or len(self._modbus_frame) < 2 or len(data) < 4):
                 return False
-            unit, function = self._modbus_request_header
+            unit, function = self._modbus_frame[:2]
             return data[0] == unit and (data[1] == function or
                                         (data[1] == (function | 0x80) and len(data) == 5))
         return self._cmd_type == "diag" and kind == "diagnostics_ans_frame"
@@ -570,8 +574,9 @@ class WMBController():
         self._client.initialize_sink()
 
     def send_command(self):
-        if self._client and self._payload_coded:
-            self._client.send(self._payload_coded)
+        if not self._polling_only:
+            payload, _ = self._submission()
+            self._client.send(payload)
 
     def initialize_sink(self):
         self._start_sinks()
@@ -580,8 +585,10 @@ class WMBController():
         self._stop_sinks()
 
     async def run(self, quit=False, timeout=10):
-        if self._cmd_type == "network_reset" or (quit and not self._polling_only):
-            reply = await self._client.exchange(self._payload_coded, self._matches_reply, timeout)
+        correlated = self._cmd_type == "modbus_1s" and self._mbproto.protocol_version == 3
+        if correlated or self._cmd_type == "network_reset" or (quit and not self._polling_only):
+            payload, matches = self._submission()
+            reply = await self._client.exchange(payload, matches, timeout)
             self._mbproto.print_decoded_msg(reply.payload)
             if self._cmd_type == "network_reset":
                 _, _, message = self._mbproto.decode_response(reply.payload)
@@ -613,8 +620,8 @@ class WMBController():
         logging.info("Entering periodical command send with polling, press Ctrl+C to exit")
         while True:
             try:
-                response, released = await self._client.exchange_with_release(
-                    self._payload_coded, self._matches_reply, timeout)
+                payload, matches = self._submission()
+                response, released = await self._client.exchange_with_release(payload, matches, timeout)
             except (asyncio.TimeoutError, _RetryableSubmissionError) as exc:
                 logging.warning("%s", str(exc) or "No response from the device!")
                 await asyncio.sleep(period)

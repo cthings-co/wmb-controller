@@ -14,6 +14,10 @@ def validate_network_reset_destination(address):
         raise ValueError("network_reset requires an explicit unicast --dst-addr")
 
 
+def default_protocol_version(command):
+    return 3 if command == "modbus_1s" else 2
+
+
 def validate_command_destination(command, address):
     if command == "network_reset":
         validate_network_reset_destination(address)

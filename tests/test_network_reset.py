@@ -467,7 +467,7 @@ class NetworkResetTests(unittest.TestCase):
 
     def test_one_shot_requires_same_port_and_diagnostics_require_answer(self):
         async def exercise(cmd, fields, right_frame):
-            client = controller.WMBController(cmd=cmd, dst_addr=22, sink_ids=["sink1"], **fields)
+            client = controller.WMBController(cmd=cmd, dst_addr=22, sink_ids=["sink1"], protocol_version=2, **fields)
             client._client._gateway.available = ("sink1",)
             sink = client._client
 
@@ -546,6 +546,104 @@ class NetworkResetTests(unittest.TestCase):
                 for path, expected in ((None, "02 03 02 00 05"), (file.name, "02 83 0b")):
                     with self.subTest(version=version, expected=expected):
                         asyncio.run(exercise(version, path, expected))
+
+    def test_v3_one_shot_rejects_stale_data_exceptions_and_nacks(self):
+        from crccheck.crc import Crc16Modbus
+
+        def rtu(data):
+            return data + Crc16Modbus.calc(data).to_bytes(2, "little")
+
+        async def exercise():
+            def read(address):
+                request = rtu(bytes((1, 3)) + address.to_bytes(2, "big") + bytes((0, 1)))
+                return controller.WMBController(cmd="modbus_1s", dst_addr=22, target_port=1,
+                                                sink_ids=["custom"], modbus_frame=request)
+
+            first, next_read = read(100), read(101)
+            codec = next_read._mbproto
+            gateway = first._client._gateway
+
+            def answer(request_id, kind):
+                msg = protocol.MbMessage(header=0x47, version=3, cmd=next_read._request_cmd,
+                                         request_id=request_id)
+                body = msg.payload.payload_answer_frame
+                if kind == "nack":
+                    body.ack_frame.acknowladge = answers.ACKNOWLADGE_NACK
+                else:
+                    response = body.modbus_response_frame
+                    response.modbus_port = 1
+                    response.modbus_frame = rtu(bytes.fromhex("018302" if kind == "exception" else "010302002a"))
+                return codec._add_crc(msg.SerializeToString())
+
+            with self.assertRaises(TimeoutError):
+                await first.run(timeout=.05)
+            old = codec.decode_response(gateway.sent[-1])[2]
+            self.assertEqual(old.version, 3)
+            self.assertNotEqual(old.request_id, 0)
+            for final in ("data", "exception", "nack"):
+                received = []
+                def replies():
+                    current = codec.decode_response(gateway.sent[-1])[2]
+                    for request_id in (old.request_id, 0):
+                        for kind in ("data", "exception", "nack"):
+                            gateway.on_data_received("custom", 0, 22, 208, 66, 77, 0, 0, 1, answer(request_id, kind))
+                    received.append(answer(current.request_id, final))
+                    gateway.on_data_received("custom", 0, 22, 208, 66, 77, 0, 0, 1, received[0])
+                gateway.inject = replies
+                with patch.object(codec, "print_decoded_msg") as report:
+                    await next_read.run(timeout=1)
+                report.assert_called_once_with(received[0])
+                old = codec.decode_response(gateway.sent[-1])[2]
+                # Wait until the previous gateway call is released before resubmitting.
+                async with asyncio.timeout(1):
+                    while next_read._client in gateway._active:
+                        await asyncio.sleep(.001)
+            gateway.inject = None
+            next_read.send_command()
+            ids = [codec.decode_response(raw)[2].request_id for raw in gateway.sent]
+            self.assertEqual(len(set(ids)), 5)
+            self.assertNotIn(0, ids)
+
+        asyncio.run(exercise())
+
+    def test_v3_periodic_one_shot_allocates_a_new_id_after_timeout(self):
+        async def exercise():
+            client = controller.WMBController(cmd="modbus_1s", dst_addr=22, target_port=1,
+                                              sink_ids=["custom"], modbus_frame=bytes.fromhex("010300000001840a"))
+            gateway = client._client._gateway
+            codec = client._mbproto
+            ids = []
+            delivered = asyncio.Event()
+            reported = []
+
+            def send():
+                rid = codec.decode_response(gateway.sent[-1])[2].request_id
+                ids.append(rid)
+                if len(ids) == 2:
+                    for current in ids:
+                        reply = protocol.MbMessage(header=0x47, version=3, cmd=client._request_cmd,
+                                                   request_id=current)
+                        reply.payload.payload_answer_frame.ack_frame.acknowladge = answers.ACKNOWLADGE_NACK
+                        gateway.on_data_received("custom", 0, 22, 208, 66, 77, 0, 0, 1,
+                                                 codec._add_crc(reply.SerializeToString()))
+
+            def receive(reply, _args):
+                reported.append(reply.request_id)
+                delivered.set()
+
+            gateway.inject = send
+            with patch.object(codec, "new_request_id", side_effect=[100, 101]):
+                task = asyncio.create_task(client.run_periodically(period=.03, timeout=.1, _callback=receive))
+                try:
+                    await asyncio.wait_for(delivered.wait(), 2)
+                finally:
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+            self.assertEqual(ids, [100, 101])
+            self.assertEqual(reported, [101])
+
+        asyncio.run(exercise())
 
     def test_deadline_and_cancellation_during_gateway_submission(self):
         async def exercise(cancel):

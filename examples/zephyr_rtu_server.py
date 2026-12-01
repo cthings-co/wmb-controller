@@ -51,6 +51,8 @@ async def main():
             help='LED value'
     )
 
+    parser.add_argument('--protocol-version', type=int, choices=(1, 2, 3), default=3,
+                        help='One-shot protocol version (select 1 or 2 for older WMB firmware)')
     args = parser.parse_args()
     args_dict = vars(args)
 

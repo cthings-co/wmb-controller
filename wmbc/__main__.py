@@ -1,6 +1,6 @@
 import argparse
 import asyncio
-from wmbc import validate_command_destination
+from wmbc import default_protocol_version, validate_command_destination
 
 async def main():
     """
@@ -68,14 +68,16 @@ async def main():
             help='Interval for periodic modbus frame'
     )
     parser.add_argument(
-        '--protocol-version', type=int, choices=[1, 2], default=2,
-        help='Protocol version; use 1 for older firmware (network_reset requires 2)'
+        '--protocol-version', type=int, choices=[1, 2, 3],
+        help='Defaults to v3 for one-shot Modbus commands and v2 otherwise; select v1/v2 for older firmware'
     )
     parser.add_argument('--sink-id', dest='sink_ids', action='append',
                         help='Gateway sink ID (required for network_reset when multiple sinks are available)')
     parser.add_argument('--reply-sink-id', dest='reply_sink_ids', action='append',
                         help='Also accept replies via this sink on the same mesh (repeatable)')
     args = parser.parse_args()
+    if args.protocol_version is None:
+        args.protocol_version = default_protocol_version(args.cmd)
     if args.cmd != 'network_reset' and args.dst_addr is None:
         args.dst_addr = 21
     try:

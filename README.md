@@ -33,11 +33,18 @@ Example commands to use it in a manual standalone workflow:
 For more details please check: `python -m wmbc --help`
 For integration examples please check `examples` directory in this repository.
 
-When waiting for a one-shot Modbus response, WMBC matches the port, unit
-address and function, including exception replies. Modbus RTU has no
-transaction ID. Two reads with the same unit, function and reply shape can
-therefore be indistinguishable after a timeout. A WMB protocol NACK also
-contains no Modbus request details.
+One-shot Modbus commands default to wire protocol v3. Each exchange, including
+each iteration of `run_periodically()`, gets a fresh 64-bit request ID. The
+WMB echoes it on data, exceptions and NACKs. WMBC ignores stale replies and
+the v3 CLI exits after the matching result. Select `--protocol-version 2` or
+`1` for older firmware. WMBC never resends an unanswered request at a lower
+version automatically.
+
+The ID travels between WMBC and the WMB. After an RS485 receive timeout, the
+updated WMB also waits one extra serial response window before transmitting
+again on that port. If a meter replies after that window and a new request is
+already on the bus, identically shaped RTU replies can still be ambiguous.
+On legacy protocol versions, delayed replies can also be ambiguous over Wirepas.
 
 For more details about your commercial deployment please reach out: [support.cthings.co](https://cthings.atlassian.net/servicedesk/customer/portals)
 
@@ -61,7 +68,7 @@ For MQTT examples go to [wmb-controller-mqtt](https://github.com/cthings-co/wmb-
 
 ## Protocol v2 and Open Join reset
 
-Version 2.0 defaults to protocol v2. To send diagnostics to older firmware:
+Commands other than one-shot Modbus use protocol v2 by default. To send diagnostics to older firmware:
 
 ```sh
 python -m wmbc --dst-addr 22 --protocol-version 1 --cmd diag
