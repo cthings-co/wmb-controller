@@ -87,7 +87,10 @@ async def main():
     args_dict = vars(args)
 
     # The gateway extension opens the system bus on import.
-    from wmbc.wmbc import SinkCtrlNoComms, WMBController
+    try:
+        from wmbc.wmbc import SinkCtrlNoComms, WMBController
+    except (OSError, SystemError) as error:
+        parser.exit(1, f"Cannot initialize the Wirepas gateway. Check system D-Bus access. {error}\n")
 
     try:
         WMBC = WMBController(**args_dict)

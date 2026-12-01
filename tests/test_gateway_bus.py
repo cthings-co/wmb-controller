@@ -258,6 +258,21 @@ async def slow_lookup(directory, cancel):
 
 def run_clients(directory, mode):
     os.environ["DBUS_SYSTEM_BUS_ADDRESS"] = os.environ["DBUS_SESSION_BUS_ADDRESS"]
+    if mode == "connection-retry":
+        from unittest.mock import patch
+        from gi.repository import GLib
+        from wmbc.wmbc import Gateway, SinkCtrlNoComms, WMBController
+
+        with patch("pydbus.SystemBus", side_effect=GLib.Error("disconnected")):
+            try:
+                WMBController(cmd="diag", dst_addr=22)
+            except SinkCtrlNoComms as error:
+                assert "system D-Bus" in str(error) and isinstance(error.__cause__, GLib.Error)
+            else:
+                raise AssertionError("Gateway opened on a disconnected bus")
+        assert Gateway._instance is None
+        WMBController(cmd="diag", dst_addr=22)
+        return
     with ExitStack() as children:
         processes = {}
 
@@ -353,6 +368,17 @@ def run_clients(directory, mode):
 @unittest.skipUnless(shutil.which("dbus-run-session") and find_spec("wirepas_gateway"),
                      "requires dbus-run-session and the gateway bindings")
 class GatewayTests(unittest.TestCase):
+    def test_cli_with_unavailable_system_bus(self):
+        root = str(Path(__file__).resolve().parents[1])
+        with tempfile.TemporaryDirectory() as path:
+            env = dict(os.environ, DBUS_SYSTEM_BUS_ADDRESS=f"unix:path={path}/missing",
+                       PYTHONPATH=os.pathsep.join((root, os.environ.get("PYTHONPATH", ""))))
+            result = subprocess.run([sys.executable, "-m", "wmbc", "--cmd", "diag"],
+                                    cwd=root, env=env, capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("system D-Bus", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
     def run_bus(self, mode):
         with tempfile.TemporaryDirectory() as path:
             root = str(Path(__file__).resolve().parents[1])
@@ -365,6 +391,9 @@ class GatewayTests(unittest.TestCase):
 
     def test_two_controllers_and_slow_submission(self):
         self.run_bus("clients")
+
+    def test_gateway_can_retry_after_connection_failure(self):
+        self.run_bus("connection-retry")
 
     def test_handoff_during_initial_discovery(self):
         self.run_bus("startup")
@@ -383,7 +412,8 @@ class GatewayTests(unittest.TestCase):
 
 if __name__ == "__main__":
     action, path = sys.argv[1:3]
-    if action in ("alternate", "clients", "handoff", "startup", "disappear", "lookup-timeout", "lookup-cancel"):
+    if action in ("alternate", "clients", "handoff", "startup", "disappear", "lookup-timeout", "lookup-cancel",
+                  "connection-retry"):
         run_clients(Path(path), action)
     else:
         serve(action, Path(path), sys.argv[3])

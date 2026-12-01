@@ -145,7 +145,10 @@ class Gateway:
                     ready.set_exception(exc)
 
         Thread(target=run, name="wmbc-dbus", daemon=True).start()
-        return ready.result()
+        try:
+            return ready.result()
+        except (GLib.Error, OSError) as exc:
+            raise SinkCtrlNoComms(f"Cannot connect to the Wirepas gateway over system D-Bus: {exc}") from exc
 
     @classmethod
     def connect(cls, client):
