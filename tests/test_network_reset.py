@@ -5,6 +5,7 @@ from enum import Enum
 from io import StringIO
 import importlib
 import sys
+from tempfile import NamedTemporaryFile
 from threading import Event
 import types
 import unittest
@@ -450,6 +451,7 @@ class NetworkResetTests(unittest.TestCase):
                         if kind == "modbus_response_frame":
                             payload.modbus_port = port
                             payload.configuration_index = index
+                            payload.modbus_frame = bytes.fromhex("01 03 02 00 01 79 84")
                     data = client._mbproto._add_crc(response.SerializeToString())
                     self.assertEqual(client._matches_reply(data), kind == right_frame and port == 1 and index == 0)
                     sink.on_data_received("sink1", 0, 22, 0, 66, 77, 0, 0, 1, data)
@@ -457,9 +459,61 @@ class NetworkResetTests(unittest.TestCase):
             sink._gateway.inject = replies
             await client.run(quit=True)
 
-        asyncio.run(exercise("modbus_1s", {"target_port": 1, "modbus_frame": b"data"},
+        asyncio.run(exercise("modbus_1s", {"target_port": 1, "modbus_frame": bytes.fromhex("01 03 00 00 00 01 84 0a")},
                              "modbus_response_frame"))
         asyncio.run(exercise("diag", {}, "diagnostics_ans_frame"))
+
+    def test_one_shot_after_timeout_ignores_other_unit_and_function(self):
+        from crccheck.crc import Crc16Modbus
+
+        def rtu(hex_data):
+            data = bytes.fromhex(hex_data)
+            return data + Crc16Modbus.calc(data).to_bytes(2, "little")
+
+        async def exercise(version, file, expected):
+            options = dict(cmd="modbus_1s", dst_addr=22, target_port=1,
+                           protocol_version=version, sink_ids=["custom"])
+            first = controller.WMBController(**options, modbus_frame=rtu("01 03 00 00 00 01"))
+            gateway = first._client._gateway
+            gateway.inject = None
+            with self.assertRaises(TimeoutError):
+                await first.run(quit=True, timeout=.05)
+            request = rtu("02 03 00 00 00 01")
+            source = {"modbus_file": file} if file else {"modbus_frame": request}
+            second = controller.WMBController(**options, **source)
+
+            def response(frame):
+                message = protocol.MbMessage(header=0x47, version=version, cmd=second._request_cmd)
+                answer = message.payload.payload_answer_frame.modbus_response_frame
+                answer.modbus_port = 1
+                answer.modbus_frame = frame
+                return second._mbproto._add_crc(message.SerializeToString())
+
+            expected_reply = response(rtu(expected))
+            ack = protocol.MbMessage(header=0x47, version=version, cmd=second._request_cmd)
+            for value in (answers.ACKNOWLADGE_ACK, answers.ACKNOWLADGE_NACK):
+                ack.payload.payload_answer_frame.ack_frame.acknowladge = value
+                self.assertEqual(second._matches_reply(second._mbproto._add_crc(ack.SerializeToString())),
+                                 value == answers.ACKNOWLADGE_NACK)
+
+            def replies():
+                for frame in (rtu("01 03 02 00 01"), rtu("01 83 02"), rtu("02 04 02 00 01"),
+                              rtu("02 84 02"), rtu("02 83"), b"\x02", b"\x02\x03"):
+                    gateway.on_data_received("custom", 0, 22, 0, 66, 77, 0, 0, 1, response(frame))
+                gateway.on_data_received("custom", 0, 22, 0, 66, 77, 0, 0, 1, expected_reply)
+
+            gateway.inject = replies
+            with patch.object(second._mbproto, "print_decoded_msg") as report:
+                await second.run(quit=True, timeout=1)
+            report.assert_called_once_with(expected_reply)
+
+        with NamedTemporaryFile() as file:
+            file.write(rtu("02 03 00 00 00 01"))
+            file.flush()
+            for version in (1, 2):
+                for path, expected in ((None, "02 03 02 00 05"), (file.name, "02 83 0b")):
+                    with self.subTest(version=version, expected=expected):
+                        asyncio.run(exercise(version, path, expected))
 
     def test_deadline_and_cancellation_during_gateway_submission(self):
         async def exercise(cancel):

@@ -33,6 +33,12 @@ Example commands to use it in a manual standalone workflow:
 For more details please check: `python -m wmbc --help`
 For integration examples please check `examples` directory in this repository.
 
+When waiting for a one-shot Modbus response, WMBC matches the port, unit
+address and function, including exception replies. Modbus RTU has no
+transaction ID. Two reads with the same unit, function and reply shape can
+therefore be indistinguishable after a timeout. A WMB protocol NACK also
+contains no Modbus request details.
+
 For more details about your commercial deployment please reach out: [support.cthings.co](https://cthings.atlassian.net/servicedesk/customer/portals)
 
 ## Usage with pre-deployed Wirepas composition

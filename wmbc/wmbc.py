@@ -523,6 +523,8 @@ class WMBController():
 
         _, _, request = self._mbproto.decode_response(self._payload_coded)
         self._request_cmd = request.cmd
+        if self._cmd_type == "modbus_1s":
+            self._modbus_request_header = request.payload.payload_cmd_frame.modbus_one_shot_frame.modbus_frame[:2]
         self._client = CommandSink(self._dst_addr, self.MB_PROTO_SRC_EP,
                                    self.MB_PROTO_DST_EP, sink_ids=self._sink_ids,
                                    reply_sink_ids=reply_sink_ids, command=(request.version, request.cmd),
@@ -536,10 +538,19 @@ class WMBController():
         frame = message.payload.payload_answer_frame
         kind = frame.WhichOneof("answer_frame")
         if kind == "ack_frame":
+            if self._cmd_type == "modbus_1s":
+                # The WMB returns a NACK when it cannot produce an RTU response.
+                return frame.ack_frame.acknowladge == answers.ACKNOWLADGE_NACK
             return frame.ack_frame.acknowladge in (answers.ACKNOWLADGE_ACK, answers.ACKNOWLADGE_NACK)
         if self._cmd_type == "modbus_1s" and kind == "modbus_response_frame":
             modbus = frame.modbus_response_frame
-            return modbus.modbus_port == self._mbproto.target_port and modbus.configuration_index == 0
+            data = modbus.modbus_frame
+            if (modbus.modbus_port != self._mbproto.target_port or modbus.configuration_index != 0
+                    or len(self._modbus_request_header) != 2 or len(data) < 4):
+                return False
+            unit, function = self._modbus_request_header
+            return data[0] == unit and (data[1] == function or
+                                        (data[1] == (function | 0x80) and len(data) == 5))
         return self._cmd_type == "diag" and kind == "diagnostics_ans_frame"
 
     def _stop_sinks(self):
