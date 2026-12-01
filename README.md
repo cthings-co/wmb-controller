@@ -39,7 +39,7 @@ For more details about your commercial deployment please reach out: [support.cth
 
 Build docker image:
 
-    cd docker/image && docker build -t wmbc-runner .
+    docker build -f docker/image/Dockerfile -t wmbc-runner .
 
 Run an example WMBC composition:
 
