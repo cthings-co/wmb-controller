@@ -48,6 +48,54 @@ On legacy protocol versions, delayed replies can also be ambiguous over Wirepas.
 
 For more details about your commercial deployment please reach out: [support.cthings.co](https://cthings.atlassian.net/servicedesk/customer/portals)
 
+### Persistent LE-01MQ meter readings
+
+Install this WMBC checkout (`python -m pip install -r requirements-integration.txt .`) and run the example
+from it on a gateway with a local Wirepas sink.
+Configure the WMB as a Modbus master and match its RS485 port to the meter's
+baud rate, parity and stop bits first. The LE-01MQ v4.5 manual gives factory
+settings of unit 1, 2400 baud and 8N1. The WMB and this meter both support 4800
+and 9600 baud. For a factory meter, select e.g. 9600 8N1 on both ends.
+[F&F LE-01MQ manual, §§4.3.1 and 8](https://www.fif.com.pl/en/index.php?controller=attachment&id_attachment=3317)
+
+```sh
+python examples/le_01mq_continuous.py --dst-addr 22 --sink-id sink0 --target-port 1 --modbus-addr 1
+```
+
+By default this writes **global WMB slots 1–8** with a 120-second interval and
+exits after the WMB acknowledges each write. The WMB continues polling after
+the script exits and across a WMB reboot. Installing the profile replaces any
+jobs already using those slots on either port. Select another contiguous range
+with `--first-index`. A failure stops setup at the current slot. Earlier
+acknowledged writes remain saved. Use one configurator per WMB at a time.
+
+To read an existing profile through a running sink, use the configured node,
+port, meter address and first slot.
+
+```sh
+python examples/le_01mq_continuous.py --dst-addr 22 --sink-id sink0 --target-port 1 --listen-only
+```
+
+`--listen-only` passively listens for WMB uplinks. Each decoded frame prints
+one line to standard output, including the UTC date and time when the listener
+processed it, the node, port, unit, slot and measurements. A voltage
+reading looks like this.
+
+```text
+2026-11-06T13:47:44.903+00:00 node=22 port=1 unit=1 slot=1 Voltage (V) = 235.09598
+```
+
+Use `--listen` to configure the jobs and then display readings. Ctrl+C exits
+the listener while the WMB keeps polling. To disable the eight slots, run the
+setup command with the same first index and `--modbus-interval 0`.
+
+The eight FC04 groups follow the MQTT example. In the third group this example
+reads registers 12–31, starting on the active-power float and including the
+power factor at 30. The MQTT script starts at 11 and reads 18 registers. Each
+measurement uses two registers. The listener also decodes the original
+18-register power group, which contains active, apparent and reactive power.
+[MQTT example](https://github.com/cthings-co/wmb-controller-mqtt/blob/main/le_01mq_set_continous_mqtt.py)
+
 ## Usage with pre-deployed Wirepas composition
 
 Build docker image:
