@@ -1,0 +1,12 @@
+*
+!pyproject.toml
+!README.md
+!LICENSE
+!wmbc/
+!wmbc/**
+**/__pycache__/
+**/*.pyc
+!docker/
+!docker/image/
+!docker/image/fota.py
+!requirements-integration.txt
