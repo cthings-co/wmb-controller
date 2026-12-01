@@ -5,6 +5,7 @@ from time import time, sleep
 import asyncio
 import signal
 
+from wsctrl.exceptions import SinkCtrlNoComms
 from wsctrl.sink_ctrl import SinkController, Nbor
 from mbproto import mb_protocol_enums_pb2 as mb_enums
 from mbproto.mb_protocol_iface import MBProto
@@ -26,6 +27,10 @@ def validate_network_reset_destination(address):
         1 <= address <= 0x7FFFFFFF or 0x81000000 <= address <= 0xFFFFFFFD
     ):
         raise ValueError("network_reset requires an explicit unicast --dst-addr")
+
+
+class _NoTransmitRoute(RuntimeError):
+    """No selected sink received the command."""
 
 
 class WMBController():
@@ -55,9 +60,12 @@ class WMBController():
         self._polling_only = self._cmd_type is None
 
         self._mbproto = MBProto(protocol_version=kwargs.get("protocol_version", 2))
-        # Provide default sink_ids if not provided in init
-        if (self._sink_ids is None):
-            self._sink_ids = ["sink0", "sink1"]
+        if self._sink_ids is None:
+            self._sink_ids = ("sink0", "sink1")
+        elif isinstance(self._sink_ids, str):
+            self._sink_ids = (self._sink_ids,)
+        else:
+            self._sink_ids = tuple(self._sink_ids)
         if (self._cmd_type is not None):
             assert self._dst_addr > 0, "Destination address cannot be 0!"
             self._client = SinkController(self._dst_addr & 0xFFFFFFFF, self.MB_PROTO_SRC_EP, self.MB_PROTO_DST_EP, sink_ids=self._sink_ids)
@@ -135,8 +143,19 @@ class WMBController():
         self._client.initialize_sink()
 
     def send_command(self):
-        if self._client and self._payload_coded:
-            self._client.send(self._payload_coded)
+        # Select and submit against the same snapshot. A separate availability
+        # check followed by SinkController.send() would discover the sinks twice.
+        try:
+            routes = [sink for sink in self._client.sink_manager.get_sinks()
+                      if sink.sink_id in self._sink_ids]
+            for sink in routes:
+                sink.send_data(self._dst_addr & 0xFFFFFFFF, self.MB_PROTO_SRC_EP, self.MB_PROTO_DST_EP,
+                               SinkController.DEFAULT_QOS, SinkController.DEFAULT_DELAY_MS,
+                               self._payload_coded, False, SinkController.MAX_HOP_LIMIT)
+        except Exception as exc:
+            raise SinkCtrlNoComms(f"Bus error: {exc}") from exc
+        if not routes:
+            raise _NoTransmitRoute("No selected transmit sink is available")
 
     def initialize_sink(self):
         self._start_sinks()
@@ -159,9 +178,16 @@ class WMBController():
     async def run_periodically(self, period=10, timeout=5, _callback=None, callback_args=None, print_default=False):
         if self._cmd_type is None:
             raise ValueError("Command not defined!")
+        if self._cmd_type == "network_reset":
+            raise ValueError("network_reset must be sent once")
         logging.info("Entering periodical command send with polling, press Ctrl+C to exit")
         while True:
-            self.send_command()
+            try:
+                self.send_command()
+            except _NoTransmitRoute as exc:
+                logging.warning("%s", exc)
+                await asyncio.sleep(period)
+                continue
             try:
                 response = await asyncio.wait_for(self._client.async_receive(), timeout=timeout)
             except asyncio.TimeoutError:

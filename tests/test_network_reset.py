@@ -12,14 +12,20 @@ from mbproto import mb_protocol_pb2 as protocol
 
 class FakeSink:
     instances = []
+    DEFAULT_QOS = DEFAULT_DELAY_MS = 0
+    MAX_HOP_LIMIT = 15
 
     def __init__(self, *args, **kwargs):
         self.args = args
         self.kwargs = kwargs
         self.sent = []
+        self.sink_id = "sink0"
+        self.available = [self]
+        self.sink_manager = types.SimpleNamespace(get_sinks=lambda: self.available)
         self.instances.append(self)
 
-    def send(self, payload):
+    def send_data(self, dst, src_ep, dst_ep, qos, delay, payload, unack, hops):
+        assert (dst, src_ep, dst_ep, qos, delay, unack, hops) == (22, 77, 66, 0, 0, False, 15)
         self.sent.append(payload)
 
 
@@ -27,6 +33,7 @@ sink_module = types.ModuleType('wsctrl.sink_ctrl')
 sink_module.SinkController = FakeSink
 sink_module.Nbor = object
 with patch.dict(sys.modules, {'wsctrl': types.ModuleType('wsctrl'),
+                              'wsctrl.exceptions': types.SimpleNamespace(SinkCtrlNoComms=ConnectionError),
                               'wsctrl.sink_ctrl': sink_module}):
     controller = importlib.import_module('wmbc.wmbc')
     cli = importlib.import_module('wmbc.__main__')
@@ -47,6 +54,18 @@ class NetworkResetTests(unittest.TestCase):
         self.assertEqual((message.version, message.cmd), (2, protocol.CMD_NETWORK_RESET))
         self.assertEqual(message.payload.payload_cmd_frame.WhichOneof('cmd_frame'),
                          'empty_frame')
+
+    def test_missing_transmit_route_and_recovery(self):
+        client = controller.WMBController(cmd="diag", dst_addr=22, sink_ids=["left", "right"])
+        sink = FakeSink.instances[-1]
+        with self.assertRaisesRegex(RuntimeError, "No selected transmit sink"):
+            client.send_command()
+        with self.assertRaisesRegex(RuntimeError, "No selected transmit sink"):
+            asyncio.run(client.run(quit=True))
+        self.assertFalse(sink.sent)
+        sink.sink_id = "right"
+        client.send_command()
+        self.assertEqual(len(sink.sent), 1)
 
     def test_v1_diagnostics_and_reset_guard(self):
         client = controller.WMBController(cmd='diag', dst_addr=22, protocol_version=1)
