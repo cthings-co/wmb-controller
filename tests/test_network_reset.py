@@ -1,53 +1,87 @@
 """Protocol tests with a fake sink; no gateway, D-Bus or radio is required."""
 import asyncio
+from collections import namedtuple
+from enum import Enum
 import importlib
 import sys
+from threading import Event
 import types
 import unittest
 from unittest.mock import patch
 
 from mbproto.mb_protocol_iface import MBProto
 from mbproto import mb_protocol_pb2 as protocol
+from mbproto import mb_protocol_answers_pb2 as answers
 
 
-class FakeSink:
-    instances = []
-    DEFAULT_QOS = DEFAULT_DELAY_MS = 0
-    MAX_HOP_LIMIT = 15
+class GatewayResult(Enum):
+    GW_RES_OK = 0
+    GW_RES_INTERNAL_ERROR = 1
+    GW_RES_INVALID_SINK_STATE = 2
+    GW_RES_SINK_OUT_OF_MEMORY = 3
+    GW_RES_SINK_TIMEOUT = 4
+    GW_RES_ACCESS_DENIED = 5
 
-    def __init__(self, *args, **kwargs):
-        self.args = args
-        self.kwargs = kwargs
+
+class FakeBus:
+    available = ("custom",)
+
+    def __init__(self):
         self.sent = []
-        self.sink_id = "sink0"
-        self.available = [self]
-        self.sink_manager = types.SimpleNamespace(get_sinks=lambda: self.available)
-        self.instances.append(self)
+        self.routes = []
+        self.started = set()
+        self.gateway_result = GatewayResult.GW_RES_OK
+        self.inject = None
 
-    def send_data(self, dst, src_ep, dst_ep, qos, delay, payload, unack, hops):
-        assert (dst, src_ep, dst_ep, qos, delay, unack, hops) == (22, 77, 66, 0, 0, False, 15)
+    def get_sinks(self):
+        def route(name):
+            sink = types.SimpleNamespace(
+                send_data=lambda *args: self.gateway_send(name, *args),
+                write_config=lambda config: self.started.add(name) if config["started"]
+                else self.started.discard(name))
+            return types.SimpleNamespace(sink_id=name, sink=sink)
+        return [route(name) for name in self.available]
+
+    def gateway_send(self, name, dst, src_ep, dst_ep, qos, delay, payload, unack, hop_limit):
+        assert (dst, src_ep, dst_ep, qos, delay, unack, hop_limit) == (22, 77, 66, 0, 0, False, 15)
         self.sent.append(payload)
+        self.routes.append(name)
+        if self.inject:
+            self.inject()
+        return self.gateway_result
 
 
 sink_module = types.ModuleType('wsctrl.sink_ctrl')
-sink_module.SinkController = FakeSink
 sink_module.Nbor = object
-with patch.dict(sys.modules, {'wsctrl': types.ModuleType('wsctrl'),
+sink_module.SinkController = types.SimpleNamespace(DEFAULT_QOS=0, DEFAULT_DELAY_MS=0, MAX_HOP_LIMIT=15)
+sink_module.WirepasResponse = namedtuple("WirepasResponse",
+    "dst src src_ep dst_ep travel_time qos hop_count payload")
+with patch.dict(sys.modules, {'wirepas_mesh_messaging': types.SimpleNamespace(GatewayResultCode=GatewayResult),
                               'wsctrl.exceptions': types.SimpleNamespace(SinkCtrlNoComms=ConnectionError),
+                              'wirepas_gateway.dbus.sink_manager': types.SimpleNamespace(
+                                  Sink=object, DBUS_SINK_PREFIX='com.wirepas.sink.'),
+                              'wsctrl': types.ModuleType('wsctrl'),
                               'wsctrl.sink_ctrl': sink_module}):
     controller = importlib.import_module('wmbc.wmbc')
     cli = importlib.import_module('wmbc.__main__')
 
 
+class FakeGateway(FakeBus, controller.Gateway):
+    def __init__(self):
+        FakeBus.__init__(self)
+        controller.Gateway.__init__(self, self)
+
+
 class NetworkResetTests(unittest.TestCase):
     def setUp(self):
-        FakeSink.instances.clear()
+        self.enterContext(patch.object(controller.Gateway, "_instance", None))
+        self.enterContext(patch.object(controller.Gateway, "_open", side_effect=FakeGateway))
+        self.enterContext(patch.dict(sys.modules, {"wmbc.wmbc": controller}))
 
     def test_v2_network_reset_and_endpoints(self):
         client = controller.WMBController(cmd='network_reset', dst_addr=22)
         client.send_command()
-        sink = FakeSink.instances[-1]
-        self.assertEqual(sink.args, (22, 77, 66))
+        sink = client._client._gateway
         self.assertEqual(len(sink.sent), 1)
         ok, error, message = MBProto().decode_response(sink.sent[0])
         self.assertTrue(ok, error)
@@ -55,45 +89,481 @@ class NetworkResetTests(unittest.TestCase):
         self.assertEqual(message.payload.payload_cmd_frame.WhichOneof('cmd_frame'),
                          'empty_frame')
 
-    def test_missing_transmit_route_and_recovery(self):
-        client = controller.WMBController(cmd="diag", dst_addr=22, sink_ids=["left", "right"])
-        sink = FakeSink.instances[-1]
-        with self.assertRaisesRegex(RuntimeError, "No selected transmit sink"):
-            client.send_command()
-        with self.assertRaisesRegex(RuntimeError, "No selected transmit sink"):
-            asyncio.run(client.run(quit=True))
-        self.assertFalse(sink.sent)
-        sink.sink_id = "right"
-        client.send_command()
-        self.assertEqual(len(sink.sent), 1)
-
     def test_v1_diagnostics_and_reset_guard(self):
-        client = controller.WMBController(cmd='diag', dst_addr=22, protocol_version=1)
+        client = controller.WMBController(cmd='diag', dst_addr=22, protocol_version=1, sink_ids=['custom'])
         client.send_command()
-        ok, error, message = MBProto().decode_response(FakeSink.instances[-1].sent[0])
+        ok, error, message = MBProto().decode_response(client._client._gateway.sent[0])
         self.assertTrue(ok, error)
         self.assertEqual((message.version, message.cmd), (1, protocol.CMD_DIAGNOSTICS))
         with self.assertRaises(ValueError):
             controller.WMBController(cmd='network_reset', dst_addr=22, protocol_version=1)
-        self.assertFalse(FakeSink.instances[-1].sent)
+        self.assertEqual(len(client._client._gateway.sent), 1)
 
     def test_reset_requires_unicast_before_constructing_sink(self):
         for address in (None, True, -1, 0, 0x80000000, 0x80FFFFFF,
                         0xFFFFFFFE, 0xFFFFFFFF, (1 << 32) + 22):
             with self.subTest(address=address), self.assertRaises(ValueError):
                 controller.WMBController(cmd='network_reset', dst_addr=address)
-        self.assertFalse(FakeSink.instances)
+        self.assertIsNone(controller.Gateway._instance)
         for address in (1, 0x7FFFFFFF, 0x81000000, 0xFFFFFFFD):
-            controller.WMBController(cmd='network_reset', dst_addr=address)
-            self.assertEqual(FakeSink.instances[-1].args[0], address)
+            client = controller.WMBController(cmd='network_reset', dst_addr=address)
+            self.assertEqual(client._client.dst, address)
+
+    def test_selection_for_initialize_and_direct_send(self):
+        with patch.object(FakeBus, "available", ("left", "right")):
+            for ids in (None, [], ["missing"], ["left", "right"]):
+                with self.subTest(ids=ids), self.assertRaises(ValueError):
+                    controller.WMBController(cmd="network_reset", dst_addr=22, sink_ids=ids).send_command()
+            client = controller.WMBController(cmd="network_reset", dst_addr=22)
+            with self.assertRaises(ValueError):
+                client.initialize_sink()
+            client = controller.WMBController(cmd="network_reset", dst_addr=22, sink_ids=["right"])
+            client.initialize_sink()
+            client.send_command()
+            self.assertEqual(client._client._gateway.started, {"right"})
+            self.assertEqual(client._client._gateway.routes, ["right"])
+        # A selected sink disappearing never redirects a later send.
+        with self.assertRaises(ValueError):
+            client.send_command()
+        self.assertEqual(client._client._gateway.routes, ["right"])
+
+    def test_missing_diagnostic_route_fails_before_waiting_and_recovers(self):
+        client = controller.WMBController(cmd="diag", dst_addr=22, sink_ids=["absent", "left"])
+        gateway = client._client._gateway
+        with self.assertRaisesRegex(RuntimeError, "No selected transmit sink"):
+            client.send_command()
+        with self.assertRaisesRegex(RuntimeError, "No selected transmit sink"):
+            asyncio.run(client.run(quit=True, timeout=None))
+        self.assertFalse(gateway.sent)
+        self.assertFalse(gateway._active)
+        with patch.object(FakeBus, "available", ("left",)):
+            client.send_command()
+        self.assertEqual(gateway.routes, ["left"])
+
+    def test_reply_identity_and_single_submission(self):
+        async def exercise():
+            for final in ("ACK", "NACK", "timeout"):
+                client = controller.WMBController(cmd="network_reset", dst_addr=22)
+                sink = client._client
+                sink._gateway.routes.clear()
+
+                def emit(sink_id="custom", src=22, src_ep=66, dst_ep=77, version=2,
+                         cmd=protocol.CMD_NETWORK_RESET, ack=answers.ACKNOWLADGE_ACK,
+                         header=0x47, echo=False, corrupt=False):
+                    msg = protocol.MbMessage(header=header, cmd=cmd, version=version)
+                    msg.payload.payload_answer_frame.ack_frame.acknowladge = ack
+                    frame = client._mbproto._add_crc(msg.SerializeToString())
+                    if echo:
+                        frame = client._payload_coded
+                    if corrupt:
+                        frame = frame[:-1]
+                    sink.on_data_received(sink_id, 0, src, 0, src_ep, dst_ep, 0, 0, 1, frame)
+
+                def replies():
+                    for kwargs in ({"sink_id": "other"}, {"src": 23}, {"src_ep": 65},
+                                   {"dst_ep": 76}, {"version": 1}, {"header": 0}, {"echo": True},
+                                   {"cmd": protocol.CMD_DIAGNOSTICS}, {"ack": 0}, {"corrupt": True}):
+                        emit(**kwargs)
+                    if final != "timeout":
+                        emit(ack=answers.ACKNOWLADGE_ACK if final == "ACK" else answers.ACKNOWLADGE_NACK)
+
+                sink._gateway.inject = replies
+                if final == "timeout":
+                    with self.assertRaisesRegex(TimeoutError, "outcome is unknown"):
+                        await client.run(timeout=0.01)
+                elif final == "NACK":
+                    with self.assertRaisesRegex(RuntimeError, "rejected"):
+                        await client.run()
+                else:
+                    await client.run()
+                with self.assertRaises(ValueError):
+                    await client.run_periodically()
+                self.assertEqual(sink._gateway.routes, ["custom"])
+                # A device reply can precede the end of the synchronous D-Bus call.
+                async with asyncio.timeout(1):
+                    while True:
+                        with sink._gateway._lock:
+                            if sink not in sink._gateway._active:
+                                break
+                        await asyncio.sleep(.001)
+
+        asyncio.run(exercise())
+
+    def test_legacy_first_submission_can_answer_via_the_other_selected_sink(self):
+        async def exercise(available):
+            client = controller.WMBController(cmd="diag", dst_addr=22, protocol_version=1,
+                                              sink_ids=["left", "right"])
+            gateway = client._client._gateway
+            gateway.routes.clear()
+            gateway.available = available
+            message = protocol.MbMessage(header=0x47, version=1, cmd=protocol.CMD_DIAGNOSTICS)
+            message.payload.payload_answer_frame.diagnostics_ans_frame.SetInParent()
+            reply = client._mbproto._add_crc(message.SerializeToString())
+
+            def respond():
+                if len(gateway.routes) == 1:
+                    gateway.available = ("left", "right")
+                    other, = set(gateway.available) - set(gateway.routes)
+                    gateway.on_data_received(other, 0, 22, 0, 66, 77, 0, 0, 1, reply)
+
+            gateway.inject = respond
+            await client.run(quit=True, timeout=1)
+        for available in (("left", "right"), ("left",)):
+            with self.subTest(available=available):
+                asyncio.run(exercise(available))
+
+    def test_legacy_conflict_across_sinks_and_v2_reply_only_sink(self):
+        async def exercise(legacy):
+            options = dict(cmd="diag", protocol_version=1) if legacy else dict(cmd="network_reset")
+            client = controller.WMBController(dst_addr=22, sink_ids=["left"],
+                                              reply_sink_ids="right", **options)
+            peer = controller.WMBController(dst_addr=22, sink_ids=["third" if legacy else "right"],
+                                            **options)
+            gateway = client._client._gateway
+            gateway.available = ("left", "right", "third")
+            client.initialize_sink()
+            entered = asyncio.Event()
+            loop = asyncio.get_running_loop()
+            gateway.inject = lambda: loop.call_soon_threadsafe(entered.set)
+            task = asyncio.create_task(client.run(quit=True, timeout=2))
+            await asyncio.wait_for(entered.wait(), 1)
+            with self.assertRaisesRegex(RuntimeError, "already pending"):
+                peer.send_command()
+            message = protocol.MbMessage(header=0x47, version=1 if legacy else 2, cmd=client._request_cmd)
+            message.payload.payload_answer_frame.ack_frame.acknowladge = answers.ACKNOWLADGE_NACK
+            nack = client._mbproto._add_crc(message.SerializeToString())
+            received = []
+            with patch.object(client._mbproto, "print_decoded_msg", side_effect=received.append):
+                gateway.on_data_received("third", 0, 22, 0, 66, 77, 0, 0, 1, nack)
+                gateway.on_data_received("right", 0, 23, 0, 66, 77, 0, 0, 1, nack)
+                message.payload.payload_answer_frame.ack_frame.acknowladge = answers.ACKNOWLADGE_ACK
+                ack = client._mbproto._add_crc(message.SerializeToString())
+                gateway.on_data_received("right", 0, 22, 0, 66, 77, 0, 0, 1, ack)
+                await task
+            self.assertEqual(received, [ack])
+            self.assertEqual(gateway.routes, ["left"])
+            self.assertEqual(gateway.started, {"left"})
+            async with asyncio.timeout(1):
+                while True:
+                    with gateway._lock:
+                        if client._client not in gateway._active:
+                            break
+                    await asyncio.sleep(.001)
+            peer.send_command()
+
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy), patch.object(controller.Gateway, "_instance", None):
+                asyncio.run(exercise(legacy))
+
+    def test_fanout_reports_a_rejected_route_despite_radio_reply(self):
+        async def exercise(rejected):
+            client = controller.WMBController(cmd="diag", dst_addr=22, protocol_version=1)
+            gateway = client._client._gateway
+            gateway.routes.clear()
+            gateway.available = ("sink0", "sink1")
+            msg = protocol.MbMessage(header=0x47, version=1, cmd=protocol.CMD_DIAGNOSTICS)
+            msg.payload.payload_answer_frame.diagnostics_ans_frame.SetInParent()
+            reply = client._mbproto._add_crc(msg.SerializeToString())
+
+            def respond():
+                route = gateway.routes[-1]
+                gateway.gateway_result = (GatewayResult.GW_RES_INTERNAL_ERROR if route == rejected
+                                          else GatewayResult.GW_RES_OK)
+                if route != rejected:
+                    gateway.on_data_received(route, 0, 22, 0, 66, 77, 0, 0, 1, reply)
+
+            gateway.inject = respond
+            with self.assertRaisesRegex(RuntimeError, rejected):
+                await client.run(quit=True, timeout=1)
+            self.assertEqual(gateway.routes, ["sink0", "sink1"])
+
+        for rejected in ("sink0", "sink1"):
+            with self.subTest(rejected=rejected):
+                asyncio.run(exercise(rejected))
+
+    def test_periodic_fanout_survives_temporary_rejection(self):
+        async def exercise(permanent_route):
+            client = controller.WMBController(cmd="diag", dst_addr=22, protocol_version=1)
+            gateway = client._client._gateway
+            gateway.available = ("sink0", "sink1")
+            msg = protocol.MbMessage(header=0x47, version=1, cmd=protocol.CMD_DIAGNOSTICS)
+            msg.payload.payload_answer_frame.diagnostics_ans_frame.SetInParent()
+            reply = client._mbproto._add_crc(msg.SerializeToString())
+            completed = []
+
+            def submit():
+                route = gateway.routes[-1]
+                cycle = (len(gateway.routes) - 1) // 2
+                if cycle == 2:
+                    gateway.gateway_result = (GatewayResult.GW_RES_ACCESS_DENIED if route == permanent_route
+                                              else GatewayResult.GW_RES_SINK_TIMEOUT)
+                elif cycle == 0 and route == "sink1":
+                    gateway.gateway_result = GatewayResult.GW_RES_SINK_OUT_OF_MEMORY
+                else:
+                    gateway.gateway_result = GatewayResult.GW_RES_OK
+                    gateway.on_data_received(route, 0, 22, 0, 66, 77, 0, 0, 1, reply)
+
+            gateway.inject = submit
+            with patch.object(asyncio, "sleep", wraps=asyncio.sleep) as sleep:
+                with self.assertRaisesRegex(RuntimeError, "GW_RES_ACCESS_DENIED"):
+                    await asyncio.wait_for(client.run_periodically(period=.01, timeout=.5,
+                        _callback=lambda *_: completed.append(True)), 2)
+            self.assertEqual(completed, [True])
+            self.assertEqual([call.args for call in sleep.await_args_list], [(.01,), (.01,)])
+            self.assertEqual(gateway.routes, ["sink0", "sink1"] * 3)
+            self.assertNotIn(client._client, gateway._active)
+
+        for route in ("sink0", "sink1"):
+            with self.subTest(route=route), patch.object(controller.Gateway, "_instance", None):
+                asyncio.run(exercise(route))
+
+    def test_single_route_diagnostics_submission(self):
+        async def exercise():
+            client = controller.WMBController(cmd="diag", dst_addr=22, sink_ids=["custom"])
+            gateway = client._client._gateway
+            gateway.gateway_result = GatewayResult.GW_RES_ACCESS_DENIED
+            with self.assertRaisesRegex(RuntimeError, "GW_RES_ACCESS_DENIED"):
+                client.send_command()
+            with self.assertRaisesRegex(RuntimeError, "GW_RES_ACCESS_DENIED"):
+                await client.run(quit=True, timeout=1)
+
+            results = iter([GatewayResult.GW_RES_SINK_TIMEOUT, GatewayResult.GW_RES_ACCESS_DENIED])
+            gateway.inject = lambda: setattr(gateway, "gateway_result", next(results))
+            with self.assertRaisesRegex(RuntimeError, "GW_RES_ACCESS_DENIED"):
+                await asyncio.wait_for(client.run_periodically(period=.01, timeout=.5), 1)
+            self.assertEqual(len(gateway.sent), 4)
+
+            msg = protocol.MbMessage(header=0x47, version=2, cmd=protocol.CMD_DIAGNOSTICS)
+            msg.payload.payload_answer_frame.ack_frame.acknowladge = answers.ACKNOWLADGE_NACK
+            nack = client._mbproto._add_crc(msg.SerializeToString())
+            gateway.inject = lambda: gateway.on_data_received("custom", 0, 22, 0, 66, 77,
+                                                               0, 0, 1, nack)
+            with self.assertLogs(level="INFO") as logs:
+                await client.run(quit=True, timeout=1)
+            self.assertIn("ACKNOWLADGE_NACK", " ".join(logs.output))
+
+        asyncio.run(exercise())
+
+    def test_gateway_error_ends_wait_without_retry(self):
+        async def exercise():
+            client = controller.WMBController(cmd="network_reset", dst_addr=22)
+            client._client._gateway.gateway_result = GatewayResult.GW_RES_INTERNAL_ERROR
+            with self.assertRaisesRegex(RuntimeError, "GW_RES_INTERNAL_ERROR"):
+                await client.run()
+            self.assertEqual(client._client._gateway.routes, ["custom"])
+            self.assertIsNone(client._client._pending)
+        asyncio.run(exercise())
+
+    def test_interrupted_reset_is_unconfirmed_and_sent_once(self):
+        async def exercise():
+            client = controller.WMBController(cmd="network_reset", dst_addr=22)
+            sink = client._client
+            submitted = asyncio.Event()
+            loop = asyncio.get_running_loop()
+            sink._gateway.inject = lambda: loop.call_soon_threadsafe(submitted.set)
+            task = asyncio.create_task(client.run())
+            await submitted.wait()
+            with self.assertLogs(level="WARNING") as logs:
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+            self.assertIn("outcome is unknown", " ".join(logs.output))
+            self.assertEqual(sink._gateway.routes, ["custom"])
+            self.assertIsNone(sink._pending)
+        asyncio.run(exercise())
+
+    def test_monitor_queues_are_isolated_and_respect_selection(self):
+        async def exercise():
+            all_sinks = controller.WMBController()._client
+            right = controller.WMBController(sink_ids="right")._client
+            command = controller.WMBController(cmd="diag", dst_addr=22, sink_ids=["left"])._client
+            command.start_monitoring()
+            for sink_id, endpoint in (("other", 42), ("right", 66), ("left", 66), ("left", 42)):
+                all_sinks._gateway.on_data_received(sink_id=sink_id, timestamp=0, src=22, dst=208,
+                    src_ep=endpoint, dst_ep=77, travel_time=0, qos=0, hop_count=1, data=sink_id.encode())
+            await asyncio.sleep(0)
+            for monitor, expected in ((right, ["right"]), (command, ["left"]),
+                                      (all_sinks, ["other", "right", "left", "left"])):
+                for name in expected:
+                    self.assertEqual((await asyncio.wait_for(monitor.async_receive(), 1)).payload,
+                                     name.encode())
+                self.assertTrue(monitor._monitor[1].empty())
+        asyncio.run(exercise())
+
+    def test_one_shot_requires_same_port_and_diagnostics_require_answer(self):
+        async def exercise(cmd, fields, right_frame):
+            client = controller.WMBController(cmd=cmd, dst_addr=22, sink_ids=["sink1"], **fields)
+            client._client._gateway.available = ("sink1",)
+            sink = client._client
+
+            def replies():
+                for kind, port, index in (("bad", 0, 0), ("modbus_response_frame", 2, 0),
+                                          ("modbus_response_frame", 1, 1), (right_frame, 1, 0)):
+                    response = protocol.MbMessage(header=0x47, version=2, cmd=client._request_cmd)
+                    if kind == "bad":
+                        response.payload.payload_cmd_frame.empty_frame.SetInParent()
+                    else:
+                        payload = getattr(response.payload.payload_answer_frame, kind)
+                        payload.SetInParent()
+                        if kind == "modbus_response_frame":
+                            payload.modbus_port = port
+                            payload.configuration_index = index
+                    data = client._mbproto._add_crc(response.SerializeToString())
+                    self.assertEqual(client._matches_reply(data), kind == right_frame and port == 1 and index == 0)
+                    sink.on_data_received("sink1", 0, 22, 0, 66, 77, 0, 0, 1, data)
+
+            sink._gateway.inject = replies
+            await client.run(quit=True)
+
+        asyncio.run(exercise("modbus_1s", {"target_port": 1, "modbus_frame": b"data"},
+                             "modbus_response_frame"))
+        asyncio.run(exercise("diag", {}, "diagnostics_ans_frame"))
+
+    def test_deadline_and_cancellation_during_gateway_submission(self):
+        async def exercise(cancel):
+            client = controller.WMBController(cmd="network_reset", dst_addr=22)
+            peer = controller.WMBController(cmd="network_reset", dst_addr=22)
+            gateway = client._client._gateway
+            gateway.routes.clear()
+            entered, unblock, finished = asyncio.Event(), Event(), asyncio.Event()
+            loop = asyncio.get_running_loop()
+
+            def slow_send():
+                loop.call_soon_threadsafe(entered.set)
+                try:
+                    assert unblock.wait(2)
+                finally:
+                    loop.call_soon_threadsafe(finished.set)
+
+            gateway.inject = slow_send
+            with self.assertRaises(TimeoutError):
+                await client.run(timeout=0)
+            self.assertFalse(gateway.routes)
+            task = asyncio.create_task(client.run(timeout=1 if cancel else 0.1))
+            try:
+                await asyncio.wait_for(entered.wait(), 1)
+                if cancel:
+                    task.cancel()
+                with self.assertRaises(asyncio.CancelledError if cancel else TimeoutError):
+                    await task
+                self.assertFalse(finished.is_set())
+                with self.assertRaisesRegex(RuntimeError, "already pending"):
+                    peer.send_command()
+                self.assertEqual(gateway.routes, ["custom"])
+            finally:
+                unblock.set()
+                await asyncio.wait_for(finished.wait(), 1)
+            gateway.inject = None
+            # The worker may still be publishing its result after leaving send_data.
+            async with asyncio.timeout(1):
+                while True:
+                    try:
+                        peer.send_command()
+                    except RuntimeError as err:
+                        self.assertIn("already pending", str(err))
+                        await asyncio.sleep(.001)
+                    else:
+                        break
+            self.assertEqual(gateway.routes, ["custom", "custom"])
+
+        asyncio.run(exercise(False))
+        asyncio.run(exercise(True))
+
+    def test_periodic_reply_precedes_gateway_error(self):
+        async def exercise():
+            client = controller.WMBController(cmd="diag", dst_addr=22, sink_ids=["custom"])
+            sink, unblock = client._client, Event()
+            message = protocol.MbMessage(header=0x47, version=2, cmd=protocol.CMD_DIAGNOSTICS)
+            message.payload.payload_answer_frame.diagnostics_ans_frame.SetInParent()
+            reply = client._mbproto._add_crc(message.SerializeToString())
+            received = asyncio.Queue()
+
+            def submit():
+                sink.on_data_received("custom", 0, 22, 0, 66, 77, 0, 0, 1, reply)
+                if len(sink._gateway.routes) == 1:
+                    assert unblock.wait(3)
+                    raise OSError("late gateway failure")
+
+            sink._gateway.inject = submit
+            task = asyncio.create_task(client.run_periodically(period=0, timeout=.5,
+                _callback=lambda *_: received.put_nowait(True)))
+            try:
+                await asyncio.wait_for(received.get(), 1)
+                with self.assertRaisesRegex(RuntimeError, "already pending"):
+                    client.send_command()
+                self.assertEqual(sink._gateway.routes, ["custom"])
+                unblock.set()
+                await asyncio.wait_for(received.get(), 1)
+            finally:
+                unblock.set()
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+
+        asyncio.run(exercise())
+
+    def test_periodic_poll_resumes_after_its_own_slow_submission(self):
+        async def exercise(cancel_while_waiting):
+            client = controller.WMBController(cmd="diag", dst_addr=22, sink_ids=["custom"])
+            sink = client._client
+            entered, unblock, answered = asyncio.Event(), Event(), asyncio.Event()
+            loop = asyncio.get_running_loop()
+            message = protocol.MbMessage(header=0x47, version=2, cmd=protocol.CMD_DIAGNOSTICS)
+            message.payload.payload_answer_frame.diagnostics_ans_frame.SetInParent()
+            reply = client._mbproto._add_crc(message.SerializeToString())
+
+            def submit():
+                if not unblock.is_set():
+                    loop.call_soon_threadsafe(entered.set)
+                    assert unblock.wait(3)
+                else:
+                    sink.on_data_received("custom", 0, 22, 0, 66, 77, 0, 0, 1, reply)
+
+            gateway = sink._gateway
+            gateway.routes.clear()
+            gateway.inject = submit
+            task = asyncio.create_task(client.run_periodically(period=.02, timeout=.1,
+                _callback=lambda *_: answered.set()))
+            try:
+                await asyncio.wait_for(entered.wait(), 1)
+                await asyncio.sleep(.2)  # The first deadline and next poll have passed.
+                self.assertFalse(task.done())
+                self.assertEqual(gateway.routes, ["custom"])
+                with self.assertRaisesRegex(RuntimeError, "already pending"):
+                    client.send_command()
+                if not cancel_while_waiting:
+                    unblock.set()
+                    await asyncio.wait_for(answered.wait(), 1)
+                    self.assertEqual(gateway.routes, ["custom", "custom"])
+            finally:
+                task.cancel()
+                try:
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+                finally:
+                    unblock.set()
+            # Cancellation while waiting must also let another caller use the route.
+            gateway.inject = None
+            async with asyncio.timeout(1):
+                while True:
+                    try:
+                        client.send_command()
+                        break
+                    except RuntimeError as err:
+                        self.assertIn("already pending", str(err))
+                        await asyncio.sleep(.005)
+
+        asyncio.run(exercise(False))
+        asyncio.run(exercise(True))
 
     def test_cli_rejects_missing_or_invalid_reset_destination(self):
-        for extra in ([], ['--dst-addr', '4294967296']):
+        for extra in ([], ['--dst-addr', '4294967296'],
+                      ['--dst-addr', '22', '--protocol-version', '1']):
             with patch.object(sys, 'argv', ['wmbc', '--cmd', 'network_reset'] + extra):
                 with patch('sys.stderr'), self.assertRaises(SystemExit) as error:
                     asyncio.run(cli.main())
                 self.assertEqual(error.exception.code, 2)
-        self.assertFalse(FakeSink.instances)
+        self.assertIsNone(controller.Gateway._instance)
 
     def test_cli_forwards_command_and_version(self):
         calls = []
@@ -108,15 +578,17 @@ class NetworkResetTests(unittest.TestCase):
             async def run(self):
                 pass
 
-        with patch.object(cli, 'WMBController', CLIController):
+        with patch.object(controller, 'WMBController', CLIController):
             with patch.object(sys, 'argv', ['wmbc', '--dst-addr', '22', '--cmd',
-                                           'network_reset']):
+                                           'network_reset', '--sink-id', 'bench', '--reply-sink-id', 'second']):
                 asyncio.run(cli.main())
             with patch.object(sys, 'argv', ['wmbc', '--cmd', 'diag',
                                            '--protocol-version', '1']):
                 asyncio.run(cli.main())
         self.assertEqual(calls[0]['protocol_version'], 2)
         self.assertEqual(calls[0]['cmd'], 'network_reset')
+        self.assertEqual(calls[0]['sink_ids'], ['bench'])
+        self.assertEqual(calls[0]['reply_sink_ids'], ['second'])
         self.assertEqual(calls[0]['dst_addr'], 22)
         self.assertEqual(calls[1]['protocol_version'], 1)
         self.assertEqual(calls[1]['dst_addr'], 21)

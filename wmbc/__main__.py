@@ -1,6 +1,6 @@
 import argparse
 import asyncio
-from wmbc.wmbc import WMBController, validate_network_reset_destination
+from wmbc import validate_network_reset_destination
 
 async def main():
     """
@@ -71,19 +71,34 @@ async def main():
         '--protocol-version', type=int, choices=[1, 2], default=2,
         help='Protocol version; use 1 for older firmware (network_reset requires 2)'
     )
+    parser.add_argument('--sink-id', dest='sink_ids', action='append',
+                        help='Gateway sink ID (required for network_reset when multiple sinks are available)')
+    parser.add_argument('--reply-sink-id', dest='reply_sink_ids', action='append',
+                        help='Also accept replies via this sink on the same mesh (repeatable)')
     args = parser.parse_args()
     if args.cmd == 'network_reset':
         try:
             validate_network_reset_destination(args.dst_addr)
+            if args.protocol_version == 1:
+                parser.error("network_reset requires protocol version 2")
         except ValueError as error:
             parser.error(str(error))
     elif args.dst_addr is None:
         args.dst_addr = 21
     args_dict = vars(args)
 
-    WMBC = WMBController(**args_dict)
-    WMBC.initialize_sink()
-    await WMBC.run()
+    # The gateway extension opens the system bus on import.
+    from wmbc.wmbc import WMBController
+
+    try:
+        WMBC = WMBController(**args_dict)
+        WMBC.initialize_sink()
+        await WMBC.run()
+    except (ValueError, RuntimeError, TimeoutError) as error:
+        parser.exit(1, f"{error}\n")
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        raise SystemExit(130) from None

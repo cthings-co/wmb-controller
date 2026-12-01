@@ -68,6 +68,32 @@ python -m wmbc --dst-addr 22 --protocol-version 2 --cmd network_reset
 ```
 
 Supply the device’s unicast node address explicitly for a network reset.
+With multiple gateway sinks, select one with `--sink-id sink1` (Python:
+`sink_ids=["sink1"]`). With a single sink, WMBC selects it automatically.
+WMBC sends one reset and waits up to ten seconds for its ACK or NACK.
+It reports a matching device reply as soon as it arrives. If the gateway is
+still processing the send, WMBC keeps the route reserved until that call ends.
+Interrupting that wait with Ctrl+C exits with status 130. The device may
+already have accepted the reset. WMBC does not retry it automatically.
+Older v2 firmware may return the reset ACK through any sink on its mesh. If
+`sink1` sends the reset and `sink2` is on the same mesh, use
+`--sink-id sink1 --reply-sink-id sink2` (Python: `reply_sink_ids=["sink2"]`).
+WMBC also listens for the reply on `sink2`; only `sink1` transmits the reset.
+Include only sinks known to share the target mesh, since other meshes can reuse node addresses.
+
+When monitoring, `--sink-id` also selects which sinks' traffic to display.
+Omit it to listen to all sinks. Multiple Python controllers share one D-Bus
+receiver. For protocol v1, WMBC accepts replies on all selected sinks from
+the first submission and rejects a concurrent identical command to the same
+node even if its transmit sink differs. For protocol v2, commands can run
+concurrently when their reply routes are disjoint. The
+command timeout covers both gateway submission and the wait for the reply.
+When a command transmits through multiple available sinks, success requires
+a matching device reply and a successful gateway send on each transmit sink.
+WMBC reports a partial submission if a reply arrives but another send is
+still outstanding at the deadline.
+If a timeout or cancellation occurs during sink discovery, WMBC skips the
+pending submission. Once submission has started, the device may act on it.
 This requires Open Join firmware on both host and radio and a commissioning
 proxy configured with the matching private provisioning key. The command clears
 **all radio settings**, including keys, radio role, network/channel and node
