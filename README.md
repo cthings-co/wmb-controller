@@ -172,9 +172,13 @@ measurement uses two registers. The listener also decodes the original
 
 ## Usage with pre-deployed Wirepas composition
 
+The Docker image installs the Wirepas-enabled SMP Client and SMP Manager
+from PyPI for firmware updates. Building it requires published releases of
+`cthingsco-smpclient[wirepas]>=7.5.2,<8` and `cthingsco-smpmgr>=0.20.4,<0.21`.
+
 Build docker image:
 
-    cd docker/image && docker build -t wmbc-runner .
+    docker build -f docker/image/Dockerfile -t wmbc-runner .
 
 Run an example WMBC composition:
 
@@ -183,6 +187,17 @@ Run an example WMBC composition:
 FOTA (Note: you need a binary provided by CTHINGS.CO):
 
     cd docker/examples/fota && docker compose up
+
+WMB 3.7 (0.0.34) can return `ENOTSUP` for the optional MCUmgr parameter
+probe. The client continues with the 512-byte Wirepas limit. Use `smpmgr --wirepas 22 image state-read` to inspect the images on node 22.
+The separate SMP slot information command is unavailable on this firmware.
+
+The updater accepts `WMB_SINK_ID` (default `sink0`) and optional
+`WMB_CSMA_HOPS` (1–15) for an explicit low-latency route. It checks the
+active image and reads back the selected trial hash and pending flag before
+resetting the WMB. It then waits up to 180 seconds for the WMB to confirm
+its own boot. During this wait, temporary sink failures and lost replies
+trigger another image state read. The updater sends the reset only once.
 
 ## Usage with MQTT
 For MQTT examples go to [wmb-controller-mqtt](https://github.com/cthings-co/wmb-controller-mqtt)
