@@ -183,6 +183,38 @@ class NetworkResetTests(unittest.TestCase):
             client.send_command()
         self.assertEqual(gateway.routes, ["left"])
 
+    def test_sink_state_attempts_all_selected_routes_on_mixed_failures(self):
+        names = ["left", "middle", "right"]
+        client = controller.WMBController(cmd="diag", dst_addr=22, sink_ids=names)
+        gateway = client._client._gateway
+        gateway.available = (*names, "unselected")
+        order = [route.sink_id for route in client._client._selected()]
+        accepted = order[2]
+        for started in (True, False):
+            change = client.initialize_sink if started else client.deinitialize_sink
+            for broken, rejected in (order[:2], order[:2][::-1]):
+                with self.subTest(started=started, broken=broken):
+                    attempted = []
+                    gateway.started = set() if started else set(names)
+                    gateway.config_results = {rejected: GatewayResult.GW_RES_ACCESS_DENIED}
+                    apply_config = gateway.write_config
+                    error = OSError("service disconnected")
+
+                    def write(name, config):
+                        attempted.append(name)
+                        if name == broken:
+                            raise error
+                        return apply_config(name, config)
+
+                    with patch.object(gateway, "write_config", side_effect=write):
+                        with self.assertRaises(controller.SinkCtrlNoComms) as raised:
+                            change()
+                    self.assertCountEqual(attempted, names)
+                    self.assertIs(raised.exception.__cause__, error)
+                    self.assertIn(f"{broken} (service disconnected)", str(raised.exception))
+                    self.assertIn(f"{rejected} (GW_RES_ACCESS_DENIED)", str(raised.exception))
+                    self.assertEqual(gateway.started, {accepted} if started else set(names) - {accepted})
+
     def test_reply_identity_and_single_submission(self):
         async def exercise():
             for final in ("ACK", "NACK", "timeout"):

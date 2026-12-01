@@ -250,16 +250,23 @@ class CommandSink:
 
     def _set_started(self, started):
         action = "start" if started else "stop"
-        rejected = []
+        failures = []
+        first_bus_error = None
         for route in self._selected():
             try:
                 result = route.sink.write_config({"started": started})
             except Exception as exc:
-                raise SinkCtrlNoComms(f"Could not {action} sink {route.sink_id}: {exc}") from exc
-            if result != GatewayResultCode.GW_RES_OK:
-                rejected.append(f"{route.sink_id} ({result.name})")
-        if rejected:
-            raise RuntimeError(f"Failed to {action} sinks: {', '.join(rejected)}")
+                if first_bus_error is None:
+                    first_bus_error = exc
+                failures.append(f"{route.sink_id} ({exc})")
+            else:
+                if result != GatewayResultCode.GW_RES_OK:
+                    failures.append(f"{route.sink_id} ({result.name})")
+        if failures:
+            message = f"Failed to {action} sinks: {', '.join(failures)}"
+            if first_bus_error is not None:
+                raise SinkCtrlNoComms(message) from first_bus_error
+            raise RuntimeError(message)
 
     def initialize_sink(self):
         self._set_started(True)
