@@ -1,6 +1,6 @@
 import argparse
 import asyncio
-from wmbc import validate_network_reset_destination
+from wmbc import validate_command_destination
 
 async def main():
     """
@@ -76,15 +76,14 @@ async def main():
     parser.add_argument('--reply-sink-id', dest='reply_sink_ids', action='append',
                         help='Also accept replies via this sink on the same mesh (repeatable)')
     args = parser.parse_args()
-    if args.cmd == 'network_reset':
-        try:
-            validate_network_reset_destination(args.dst_addr)
-            if args.protocol_version == 1:
-                parser.error("network_reset requires protocol version 2")
-        except ValueError as error:
-            parser.error(str(error))
-    elif args.dst_addr is None:
+    if args.cmd != 'network_reset' and args.dst_addr is None:
         args.dst_addr = 21
+    try:
+        validate_command_destination(args.cmd, args.dst_addr)
+    except ValueError as error:
+        parser.error(str(error))
+    if args.cmd == 'network_reset' and args.protocol_version == 1:
+        parser.error("network_reset requires protocol version 2")
     args_dict = vars(args)
 
     # The gateway extension opens the system bus on import.

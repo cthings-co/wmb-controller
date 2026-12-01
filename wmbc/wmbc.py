@@ -12,7 +12,8 @@ from wsctrl.exceptions import SinkCtrlNoComms
 from wsctrl.sink_ctrl import Nbor, SinkController, WirepasResponse
 from mbproto import mb_protocol_answers_pb2 as answers
 from mbproto.mb_protocol_iface import MBProto
-from wmbc import _is_unicast, validate_network_reset_destination
+from wmbc import _is_unicast, validate_command_destination
+from wmbc import validate_network_reset_destination as validate_network_reset_destination
 
 
 logging.basicConfig(level=logging.INFO)
@@ -434,8 +435,7 @@ class WMBController():
         reply_sink_ids = kwargs.get("reply_sink_ids")
         self._cmd_type = kwargs.get("cmd")
         self._dst_addr = kwargs.get("dst_addr")
-        if self._cmd_type == "network_reset":
-            validate_network_reset_destination(self._dst_addr)
+        validate_command_destination(self._cmd_type, self._dst_addr)
         self._dev_mode = kwargs.get("dev_mode")
         self._ant_cfg = kwargs.get("ant_cfg")
         self._target_port = kwargs.get("target_port")
@@ -452,7 +452,6 @@ class WMBController():
                 raise ValueError("--reply-sink-id requires a command")
             self._client = CommandSink(self._dst_addr, pm=True, sink_ids=self._sink_ids)
             return
-        assert self._dst_addr > 0, "Destination address cannot be 0!"
 
         if self._cmd_type == "reset":
             self._payload_coded = self._mbproto.create_device_reset()
@@ -519,7 +518,7 @@ class WMBController():
 
         _, _, request = self._mbproto.decode_response(self._payload_coded)
         self._request_cmd = request.cmd
-        self._client = CommandSink(self._dst_addr & 0xFFFFFFFF, self.MB_PROTO_SRC_EP,
+        self._client = CommandSink(self._dst_addr, self.MB_PROTO_SRC_EP,
                                    self.MB_PROTO_DST_EP, sink_ids=self._sink_ids,
                                    reply_sink_ids=reply_sink_ids, command=(request.version, request.cmd),
                                    network_reset=self._cmd_type == "network_reset")

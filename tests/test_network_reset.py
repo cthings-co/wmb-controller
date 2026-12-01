@@ -2,6 +2,7 @@
 import asyncio
 from collections import namedtuple
 from enum import Enum
+from io import StringIO
 import importlib
 import sys
 from threading import Event
@@ -126,6 +127,19 @@ class NetworkResetTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             client.send_command()
         self.assertEqual(client._client._gateway.routes, ["right"])
+
+    def test_command_destination_range(self):
+        for address in (None, True, False, "22", 22.0, -1, 0, 1 << 32, (1 << 32) + 22):
+            with self.subTest(address=address), self.assertRaises(ValueError):
+                controller.WMBController(cmd="diag", dst_addr=address)
+        self.assertIsNone(controller.Gateway._instance)
+        with patch.object(FakeBus, "gateway_send", autospec=True,
+                          return_value=GatewayResult.GW_RES_OK) as send:
+            for address in (1, 22, 0x80000000, 0x80FFFFFF, 0xFFFFFFFE, 0xFFFFFFFF):
+                with self.subTest(address=address):
+                    client = controller.WMBController(cmd="diag", dst_addr=address, sink_ids=["custom"])
+                    client.send_command()
+                    self.assertEqual(send.call_args.args[2], address)
 
     def test_missing_diagnostic_route_fails_before_waiting_and_recovers(self):
         client = controller.WMBController(cmd="diag", dst_addr=22, sink_ids=["absent", "left"])
@@ -563,6 +577,15 @@ class NetworkResetTests(unittest.TestCase):
                 with patch('sys.stderr'), self.assertRaises(SystemExit) as error:
                     asyncio.run(cli.main())
                 self.assertEqual(error.exception.code, 2)
+        self.assertIsNone(controller.Gateway._instance)
+
+    def test_cli_rejects_out_of_range_diagnostic_destination(self):
+        argv = ["wmbc", "--cmd", "diag", "--dst-addr", "4294967318"]
+        with patch.object(sys, "argv", argv), patch("sys.stderr", new_callable=StringIO) as stderr:
+            with self.assertRaises(SystemExit) as error:
+                asyncio.run(cli.main())
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn("--dst-addr", stderr.getvalue())
         self.assertIsNone(controller.Gateway._instance)
 
     def test_cli_forwards_command_and_version(self):
