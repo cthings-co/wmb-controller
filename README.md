@@ -312,6 +312,9 @@ The Python API exposes the same selection:
 WMBController(cmd="network_reset", dst_addr=22)
 ```
 
+WMBC supports mbproto 2.x. CI and Docker use
+`requirements-integration.txt` to install mbproto 2.0.1 and wsctrl 1.0.3
+from PyPI.
 mbproto uses upstream PyModbus. Use a fresh environment when moving from
 cthingsco-pymodbus because both distributions install the same Python modules.
 
