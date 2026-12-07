@@ -3,7 +3,7 @@ name: wmb-controller CI
 on:
   push:
     branches: [ main ]
-    tags: ['*']
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -17,7 +17,7 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v6
         with:
           submodules: recursive
 
@@ -29,22 +29,44 @@ jobs:
       - name: Install libs, pkg-config and pipx
         run: |
           sudo apt-get update
-          sudo apt-get install -y libcairo2-dev libgirepository-2.0-dev libsystemd-dev pkg-config pipx
+          sudo apt-get install -y libcairo2-dev libgirepository-2.0-dev libsystemd-dev pkg-config dbus-daemon pipx
 
       - name: Install Poetry and Twine
-        run: pipx install poetry twine
+        run: |
+          pipx install poetry
+          pipx install twine
 
       - name: Configure Poetry
         run: poetry config virtualenvs.create true
 
       - name: Install dependencies
-        run: poetry install --no-root --no-interaction --sync
+        run: poetry run python -m pip install -r requirements-integration.txt .
 
       - name: Build with Poetry
         run: poetry build
 
+      - name: Test protocol commands
+        run: poetry run python -m unittest discover -s tests -v
+
+      - name: Test updater in the release image
+        run: |
+          docker build -f docker/image/Dockerfile -t wmbc-test .
+          docker run --rm --network none wmbc-test
+          docker run --rm --network none wmbc-test smpmgr --help
+          docker run --rm --network none -v "$PWD/docker/tests/test_image_updater.py:/tmp/test_image_updater.py:ro" wmbc-test python -O /tmp/test_image_updater.py
+
+      - name: Exercise two Wirepas SMP sessions on a private D-Bus
+        run: |
+          dbus-run-session -- bash -ec '
+            socket_path=${DBUS_SESSION_BUS_ADDRESS#unix:path=}
+            socket_path=${socket_path%%,*}
+            docker run --rm --network none --user "$(id -u):$(id -g)" \
+              -v "$socket_path:/tmp/sink.sock" -e DBUS_SYSTEM_BUS_ADDRESS=unix:path=/tmp/sink.sock \
+              -v "$PWD/docker/tests/test_smp_sessions.py:/tmp/pair.py:ro" wmbc-test python /tmp/pair.py
+          '
+
       - name: Upload dist artifact
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v7
         with:
           name: dist-folder
           path: dist/
@@ -53,14 +75,23 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         id: tag_check
         run: |
-          if [[ "$GITHUB_REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "IS_VERSION=true" >> $GITHUB_ENV
+          set -eu
+          shopt -s nullglob
+          wheels=(dist/*.whl)
+          sources=(dist/*.tar.gz)
+          [[ ${#wheels[@]} == 1 && ${#sources[@]} == 1 ]]
+          version=$(python -c 'import sys,tomllib; print(tomllib.load(open(sys.argv[1],"rb"))["project"]["version"])' pyproject.toml)
+          [[ "$GITHUB_REF_NAME" == "v$version" && "${wheels[0]}" == *-"$version"-*.whl && "${sources[0]}" == *-"$version".tar.gz ]]
+          if [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "IS_VERSION=true" >> "$GITHUB_ENV"
+          elif [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+rc[0-9]+$ ]]; then
+            echo "IS_VERSION=false" >> "$GITHUB_ENV"
           else
-            echo "IS_VERSION=false" >> $GITHUB_ENV
+            exit 1
           fi
 
       - name: Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         if: env.IS_VERSION == 'true'
         with:
          prerelease: false
@@ -69,7 +100,7 @@ jobs:
            dist/*.tar.gz
 
       - name: Prerelease
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         if: env.IS_VERSION == 'false'
         with:
          prerelease: true
@@ -79,10 +110,14 @@ jobs:
 
       - name: Publish to PyPI
         if: env.IS_VERSION == 'true'
-        run: |
-          poetry run twine upload -u __token__ -p ${{ secrets.PYPI_PROD }} dist/*
+        env:
+          TWINE_USERNAME: __token__
+          TWINE_PASSWORD: ${{ secrets.PYPI_PROD }}
+        run: twine upload dist/*
 
       - name: Publish to test PyPI
         if: env.IS_VERSION == 'false'
-        run: |
-          poetry run twine upload -u __token__ -p ${{ secrets.PYPI_DEV }} --repository testpypi dist/*
+        env:
+          TWINE_USERNAME: __token__
+          TWINE_PASSWORD: ${{ secrets.PYPI_DEV }}
+        run: twine upload --repository testpypi dist/*
