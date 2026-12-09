@@ -98,6 +98,10 @@ measurement uses two registers. The listener also decodes the original
 
 ## Usage with pre-deployed Wirepas composition
 
+The Docker image installs the Wirepas-enabled SMP Client and SMP Manager
+from PyPI for firmware updates. Building it requires published releases of
+`cthingsco-smpclient[wirepas]>=7.5.1,<8` and `cthingsco-smpmgr>=0.20.3,<0.21`.
+
 Build docker image:
 
     docker build -f docker/image/Dockerfile -t wmbc-runner .

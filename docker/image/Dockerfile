@@ -8,8 +8,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY pyproject.toml README.md LICENSE requirements-integration.txt /tmp/wmbc/
 COPY wmbc /tmp/wmbc/wmbc
 RUN pip install --no-cache-dir -r /tmp/wmbc/requirements-integration.txt /tmp/wmbc \
-    "cthingsco-smpclient[wirepas] @ git+https://github.com/cthings-co/smpclient.git@998513e65caa44932c9f77d16b30c5e206c7e749" \
-    "cthingsco-smpmgr @ git+https://github.com/cthings-co/smpmgr.git@233ae9a14b132929450ead25ec542b7a1b279281" \
+    "cthingsco-smpclient[wirepas]>=7.5.1,<8" \
+    "cthingsco-smpmgr>=0.20.3,<0.21" \
     && pip check && rm -rf /tmp/wmbc
 COPY docker/image/fota.py /home/ct/fota.py
 USER ct
