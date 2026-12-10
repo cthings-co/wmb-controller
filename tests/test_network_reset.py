@@ -90,14 +90,14 @@ class NetworkResetTests(unittest.TestCase):
         self.enterContext(patch.object(controller.Gateway, "_open", side_effect=FakeGateway))
         self.enterContext(patch.dict(sys.modules, {"wmbc.wmbc": controller}))
 
-    def test_v2_network_reset_and_endpoints(self):
+    def test_default_network_reset_and_endpoints(self):
         client = controller.WMBController(cmd='network_reset', dst_addr=22)
         client.send_command()
         sink = client._client._gateway
         self.assertEqual(len(sink.sent), 1)
         ok, error, message = MBProto().decode_response(sink.sent[0])
         self.assertTrue(ok, error)
-        self.assertEqual((message.version, message.cmd), (2, protocol.CMD_NETWORK_RESET))
+        self.assertEqual((message.version, message.cmd), (3, protocol.CMD_NETWORK_RESET))
         self.assertEqual(message.payload.payload_cmd_frame.WhichOneof('cmd_frame'),
                          'empty_frame')
 
@@ -223,7 +223,7 @@ class NetworkResetTests(unittest.TestCase):
                 sink = client._client
                 sink._gateway.routes.clear()
 
-                def emit(sink_id="custom", src=22, src_ep=66, dst_ep=77, version=2,
+                def emit(sink_id="custom", src=22, src_ep=66, dst_ep=77, version=3,
                          cmd=protocol.CMD_NETWORK_RESET, ack=answers.ACKNOWLADGE_ACK,
                          header=0x47, echo=False, corrupt=False):
                     msg = protocol.MbMessage(header=header, cmd=cmd, version=version)
@@ -290,11 +290,12 @@ class NetworkResetTests(unittest.TestCase):
 
     def test_legacy_conflict_across_sinks_and_v2_reply_only_sink(self):
         async def exercise(legacy):
-            options = dict(cmd="diag", protocol_version=1) if legacy else dict(cmd="network_reset")
+            options = dict(cmd="diag") if legacy else dict(cmd="network_reset", protocol_version=2)
             client = controller.WMBController(dst_addr=22, sink_ids=["left"],
                                               reply_sink_ids="right", **options)
+            peer_options = dict(options, protocol_version=1) if legacy else options
             peer = controller.WMBController(dst_addr=22, sink_ids=["third" if legacy else "right"],
-                                            **options)
+                                            **peer_options)
             gateway = client._client._gateway
             gateway.available = ("left", "right", "third")
             client.initialize_sink()
@@ -584,6 +585,39 @@ class NetworkResetTests(unittest.TestCase):
         asyncio.run(exercise("modbus_1s", {"target_port": 1, "modbus_frame": bytes.fromhex("01 03 00 00 00 01 84 0a")},
                              "modbus_response_frame"))
         asyncio.run(exercise("diag", {}, "diagnostics_ans_frame"))
+
+    def test_request_id_wire_field_is_exclusive_to_v3_one_shots(self):
+        for version in (1, 2, 3):
+            for cmd in ("diag", "modbus_1s"):
+                fields = dict(target_port=1, modbus_frame=bytes.fromhex("010300000001840a"))
+                client = controller.WMBController(cmd=cmd, dst_addr=22, protocol_version=version, **fields)
+                raw, _ = client._submission()
+                ok, error, message = client._mbproto.decode_response(raw)
+                self.assertTrue(ok, error)
+                self.assertEqual(message.version, version)
+                needs_id = cmd == "modbus_1s" and version == 3
+                self.assertEqual(bool(message.request_id), needs_id)
+                message.ClearField("request_id")
+                self.assertEqual(raw == client._mbproto._add_crc(message.SerializeToString()), not needs_id)
+
+    def test_default_one_shot_uses_received_version_to_match(self):
+        client = controller.WMBController(cmd="modbus_1s", dst_addr=22, target_port=1,
+                                          modbus_frame=bytes.fromhex("010300000001840a"))
+        payload, matches = client._submission()
+        request = client._mbproto.decode_response(payload)[2]
+        self.assertEqual(request.version, 3)
+        for version, rid, accepted in ((1, 0, True), (2, 0, True), (0, 0, False),
+                                       (2, request.request_id, False), (3, 0, False),
+                                       (4, request.request_id, True), (4, 0, False),
+                                       (0xFFFFFFFF, request.request_id, True),
+                                       (0xFFFFFFFF, request.request_id ^ 1, False)):
+            with self.subTest(version=version, request_id=rid):
+                msg = protocol.MbMessage(header=request.header, version=version,
+                                         cmd=request.cmd, request_id=rid)
+                response = msg.payload.payload_answer_frame.modbus_response_frame
+                response.modbus_port = 1
+                response.modbus_frame = bytes.fromhex("010302002a399b")
+                self.assertEqual(matches(client._mbproto._add_crc(msg.SerializeToString())), accepted)
 
     def test_one_shot_after_timeout_ignores_other_unit_and_function(self):
         from crccheck.crc import Crc16Modbus
@@ -931,7 +965,7 @@ class NetworkResetTests(unittest.TestCase):
             with patch.object(sys, 'argv', ['wmbc', '--cmd', 'diag',
                                            '--protocol-version', '1']):
                 asyncio.run(cli.main())
-        self.assertEqual(calls[0]['protocol_version'], 2)
+        self.assertEqual(calls[0]['protocol_version'], 3)
         self.assertEqual(calls[0]['cmd'], 'network_reset')
         self.assertEqual(calls[0]['sink_ids'], ['bench'])
         self.assertEqual(calls[0]['reply_sink_ids'], ['second'])

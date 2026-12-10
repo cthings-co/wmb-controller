@@ -70,7 +70,7 @@ async def main():
     )
 
     parser.add_argument('--protocol-version', type=int, choices=(1, 2, 3), default=3,
-                        help='One-shot protocol version (select 1 or 2 for older WMB firmware)')
+                        help='Outgoing one-shot version (default 3); 3.7 replies are accepted automatically')
     args = parser.parse_args()
     if args.period <= 0:
         parser.error("--period must be positive")

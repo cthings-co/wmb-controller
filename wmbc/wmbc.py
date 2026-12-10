@@ -15,7 +15,7 @@ from wsctrl.exceptions import SinkCtrlNoComms
 from wsctrl.sink_ctrl import Nbor, SinkController, WirepasResponse
 from mbproto import mb_protocol_answers_pb2 as answers, mb_protocol_pb2 as protocol
 from mbproto.mb_protocol_iface import MBProto
-from wmbc import _is_unicast, default_protocol_version, validate_command_destination
+from wmbc import _is_unicast, DEFAULT_PROTOCOL_VERSION, validate_command_destination
 from wmbc import validate_network_reset_destination as validate_network_reset_destination
 
 
@@ -178,13 +178,14 @@ class Gateway:
     def reserve(self, client, sinks):
         # Legacy firmware routes replies to any sink. Different transmit routes
         # therefore cannot distinguish two v1 requests to the same node.
-        legacy = client.command is not None and client.command[0] == 1
+        cmd = client.command[1] if client.command is not None else None
         with self._lock:
             for other, routes in self._active.items():
                 same_device = (client.dst == other.dst or not _is_unicast(client.dst)
                                or not _is_unicast(other.dst))
-                if other is client or (same_device and client.command == other.command
-                                       and (legacy or sinks & routes)):
+                same_command = other.command is not None and cmd == other.command[1]
+                if other is client or (same_device and same_command
+                                       and (cmd != protocol.CMD_NETWORK_RESET or sinks & routes)):
                     raise RuntimeError("A matching command is already pending")
             self._active[client] = sinks
 
@@ -363,7 +364,7 @@ class CommandSink:
         # A v1 reply can arrive on another selected sink during the first send.
         # Publish no receive routes until a gateway submission actually starts.
         sending = passive
-        if self.command and self.command[0] == 1:
+        if self.command and self.command[1] != protocol.CMD_NETWORK_RESET:
             selected = self._default_sink_ids if self._sink_ids is None else self._sink_ids
             sending = sending.union(selected)
 
@@ -499,8 +500,7 @@ class WMBController():
         self._modbus_cfg_idx = kwargs.get("modbus_cfg_idx")
         self._polling_only = self._cmd_type is None
 
-        default_version = default_protocol_version(self._cmd_type)
-        self._mbproto = MBProto(protocol_version=kwargs.get("protocol_version", default_version))
+        self._mbproto = MBProto(protocol_version=kwargs.get("protocol_version", DEFAULT_PROTOCOL_VERSION))
         if self._polling_only:
             if reply_sink_ids:
                 raise ValueError("--reply-sink-id requires a command")
@@ -581,11 +581,15 @@ class WMBController():
     def _matches_reply(self, payload, *, request_id=None):
         valid, _, message = self._mbproto.decode_response(payload)
         if (not valid or message.header != self._mbproto.PROTOCOL_HEADER
-                or message.version != self._mbproto.protocol_version or message.cmd != self._request_cmd):
+                or not message.version or message.cmd != self._request_cmd):
             return False
-        if self._cmd_type == "modbus_1s" and message.version == 3:
+        if self._cmd_type == "network_reset" and message.version < 2:
+            return False
+        if self._cmd_type == "modbus_1s" and message.version >= 3:
             if not request_id or message.request_id != request_id:
                 return False
+        elif message.request_id:
+            return False
         frame = message.payload.payload_answer_frame
         kind = frame.WhichOneof("answer_frame")
         if kind == "ack_frame":

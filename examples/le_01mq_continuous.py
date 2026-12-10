@@ -59,7 +59,7 @@ def measurements(block, unit, frame):
 def periodic_answer(codec, payload):
     valid, _, message = codec.decode_response(payload)
     if (valid and message.header == codec.PROTOCOL_HEADER
-            and 1 <= message.version <= getattr(codec, "MAX_PROTOCOL_VERSION", codec.PROTOCOL_VERSION)
+            and message.version >= 1 and not message.request_id
             and message.cmd == protocol.CMD_MODBUS_PERIODICAL
             and message.payload.WhichOneof("payload_frame") == "payload_answer_frame"):
         return message
@@ -71,7 +71,7 @@ async def configure(args, codec, sink):
 
     def matches_ack(payload):
         message = periodic_answer(codec, payload)
-        if message is None or message.version != codec.protocol_version:
+        if message is None:
             return False
         answer = message.payload.payload_answer_frame
         return (answer.WhichOneof("answer_frame") == "ack_frame" and
@@ -134,7 +134,7 @@ def arguments(argv=None):
     parser.add_argument("--modbus-interval", type=int, default=120,
                         help="Polling interval in seconds (default: 120); zero disables these slots")
     parser.add_argument("--first-index", type=int, default=1, help="First of eight global WMB slots (default: 1)")
-    parser.add_argument("--protocol-version", type=int, choices=(1, 2), default=2)
+    parser.add_argument("--protocol-version", type=int, choices=(1, 2, 3), default=3)
     parser.add_argument("--timeout", type=float, default=20, help="Seconds to wait for each slot")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--listen", action="store_true", help="Display periodic readings after setup")

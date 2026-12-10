@@ -1,6 +1,6 @@
 import argparse
 import asyncio
-from wmbc import default_protocol_version, validate_command_destination
+from wmbc import DEFAULT_PROTOCOL_VERSION, validate_command_destination
 
 async def main():
     """
@@ -68,16 +68,14 @@ async def main():
             help='Interval for periodic modbus frame'
     )
     parser.add_argument(
-        '--protocol-version', type=int, choices=[1, 2, 3],
-        help='Defaults to v3 for one-shot Modbus commands and v2 otherwise; select v1/v2 for older firmware'
+        '--protocol-version', type=int, choices=[1, 2, 3], default=DEFAULT_PROTOCOL_VERSION,
+        help='Outgoing command version (default 3); 3.7 replies are accepted automatically'
     )
     parser.add_argument('--sink-id', dest='sink_ids', action='append',
                         help='Gateway sink ID (required for network_reset when multiple sinks are available)')
     parser.add_argument('--reply-sink-id', dest='reply_sink_ids', action='append',
                         help='Also accept replies via this sink on the same mesh (repeatable)')
     args = parser.parse_args()
-    if args.protocol_version is None:
-        args.protocol_version = default_protocol_version(args.cmd)
     if args.cmd not in (None, 'network_reset') and args.dst_addr is None:
         args.dst_addr = 21
     try:
@@ -85,7 +83,7 @@ async def main():
     except ValueError as error:
         parser.error(str(error))
     if args.cmd == 'network_reset' and args.protocol_version == 1:
-        parser.error("network_reset requires protocol version 2")
+        parser.error("network_reset requires protocol version 2 or later")
     args_dict = vars(args)
 
     # The gateway extension opens the system bus on import.

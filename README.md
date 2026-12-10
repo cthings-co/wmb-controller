@@ -33,12 +33,12 @@ Example commands to use it in a manual standalone workflow:
 For more details please check: `python -m wmbc --help`
 For integration examples please check `examples` directory in this repository.
 
-One-shot Modbus commands default to wire protocol v3. Each exchange, including
-each iteration of `run_periodically()`, gets a fresh 64-bit request ID. The
-WMB echoes it on data, exceptions and NACKs. WMBC ignores stale replies and
-the v3 CLI exits after the matching result. Select `--protocol-version 2` or
-`1` for older firmware. WMBC never resends an unanswered request at a lower
-version automatically.
+WMBC sends commands in protocol v3 by default. A 3.7 WMB executes its
+supported commands and replies in v1. WMBC accepts that reply directly.
+The 3.7 firmware ignores the Open Join network-reset command. Each v3 one-shot gets a fresh 64-bit request ID. Replies marked
+v3 or higher must echo it. Legacy one-shot replies have no ID and are matched
+by node, command, port and Modbus response. Use `--protocol-version 1` or
+`2` when a device specifically requires that outgoing format.
 
 The ID travels between WMBC and the WMB. After an RS485 receive timeout, the
 updated WMB also waits one extra serial response window before transmitting
@@ -118,18 +118,18 @@ FOTA (Note: you need a binary provided by CTHINGS.CO):
 For MQTT examples go to [wmb-controller-mqtt](https://github.com/cthings-co/wmb-controller-mqtt)
 
 
-## Protocol v2 and Open Join reset
+## Protocol compatibility and Open Join reset
 
-Commands other than one-shot Modbus use protocol v2 by default. To send diagnostics to older firmware:
+All commands use protocol v3 by default. To send diagnostics to a 3.7 or 4.5 WMB, run
 
 ```sh
-python -m wmbc --dst-addr 22 --protocol-version 1 --cmd diag
+python -m wmbc --dst-addr 22 --cmd diag
 ```
 
 To clear a commissioned device's radio configuration and re-enable Open Join:
 
 ```sh
-python -m wmbc --dst-addr 22 --protocol-version 2 --cmd network_reset
+python -m wmbc --dst-addr 22 --cmd network_reset
 ```
 
 Supply the device’s unicast node address explicitly for a network reset.
@@ -148,10 +148,10 @@ Include only sinks known to share the target mesh, since other meshes can reuse 
 
 When monitoring, `--sink-id` also selects which sinks' traffic to display.
 Omit it to listen to all sinks. Multiple Python controllers share one D-Bus
-receiver. For protocol v1, WMBC accepts replies on all selected sinks from
-the first submission and rejects a concurrent identical command to the same
-node even if its transmit sink differs. For protocol v2, commands can run
-concurrently when their reply routes are disjoint. The
+receiver. For commands supported by 3.7, WMBC accepts replies on the selected
+sinks once submission begins. It reserves the command and destination across
+routes because a legacy device may reply through any sink. Network resets can
+run concurrently on disjoint routes. The
 command timeout covers both gateway submission and the wait for the reply.
 One-shot Modbus requests and commands that change settings transmit through
 the first available selected sink, in the order supplied. Other selected sinks
@@ -181,7 +181,7 @@ service path in that case.
 The Python API exposes the same selection:
 
 ```python
-WMBController(cmd="network_reset", dst_addr=22, protocol_version=2)
+WMBController(cmd="network_reset", dst_addr=22)
 ```
 
 WMBC requires mbproto 2.0.0 or a later 2.x release. CI and Docker use
