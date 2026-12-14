@@ -1,6 +1,7 @@
 import argparse
 import asyncio
-from wmbc.wmbc import WMBController
+from wmbc.routing import add_route_options, validate_csma_route
+from wmbc import DEFAULT_PROTOCOL_VERSION, _is_unicast, validate_command_destination
 
 async def main():
     """
@@ -13,14 +14,13 @@ async def main():
         '--dst-addr',
         required=False,
         type=int,
-        default=21,
-        help='Destination address'
+        help='Destination node address (required for network_reset; other commands default to 21; omit to monitor all nodes)'
     )
     parser.add_argument(
         '--cmd',
         required=False,
         type=str,
-        choices=['reset', 'diag', 'dev_mode', 'ant_cfg', 'port_cfg', 'modbus_1s', 'modbus_p'],
+        choices=['reset', 'network_reset', 'diag', 'dev_mode', 'ant_cfg', 'port_cfg', 'modbus_1s', 'modbus_p'],
         help='Command Types'
     )
     parser.add_argument(
@@ -68,12 +68,40 @@ async def main():
             type=int,
             help='Interval for periodic modbus frame'
     )
+    parser.add_argument(
+        '--protocol-version', type=int, choices=[1, 2, 3], default=DEFAULT_PROTOCOL_VERSION,
+        help='Outgoing command version (default 3); 3.7 replies are accepted automatically'
+    )
+    add_route_options(parser)
+    parser.add_argument('--reply-sink-id', dest='reply_sink_ids', action='append',
+                        help='Also accept replies via this sink on the same mesh (repeatable)')
     args = parser.parse_args()
+    if args.cmd not in (None, 'network_reset') and args.dst_addr is None:
+        args.dst_addr = 21
+    try:
+        validate_command_destination(args.cmd, args.dst_addr)
+        validate_csma_route(args.csma_hops, args.dst_addr, args.sink_ids, monitor=args.cmd is None)
+    except ValueError as error:
+        parser.error(str(error))
+    if args.cmd == 'network_reset' and args.protocol_version == 1:
+        parser.error("network_reset requires protocol version 2 or later")
     args_dict = vars(args)
 
-    WMBC = WMBController(**args_dict)
-    WMBC.initialize_sink()
-    await WMBC.run()
+    # The gateway extension opens the system bus on import.
+    try:
+        from wmbc.wmbc import SinkCtrlNoComms, WMBController
+    except (OSError, SystemError) as error:
+        parser.exit(1, f"Cannot initialize the Wirepas gateway. Check system D-Bus access. {error}\n")
+
+    try:
+        WMBC = WMBController(**args_dict)
+        WMBC.initialize_sink()
+        await WMBC.run(quit=args.cmd is not None and _is_unicast(args.dst_addr))
+    except (ValueError, RuntimeError, OSError, SinkCtrlNoComms) as error:
+        parser.exit(1, f"{error}\n")
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        raise SystemExit(130) from None
