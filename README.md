@@ -2,6 +2,26 @@
 
 Wireless Modbus Bridge Controller is a reference software of how to use and manage Wireless Modbus Bridge device. It provides a dedicated `WMBController` interface which can be used in standalone application to manually send out configuration and Modbus data to the device or it can be integrated into a 3rd party software.
 
+## 2.0 release notes
+
+**Breaking change for multi-sink gateways.** Modbus one-shots, including
+reads, and commands that change a device now transmit once through the first
+available selected sink. Earlier versions could send the same command through
+several sinks. A diagnostic reply through `sink1` does not mean a Modbus
+request through `sink0` will reach that device. For a WMB on the second
+mesh, select `--sink-id sink1`. On one mesh with several sinks, add
+`--reply-sink-id sink0` if older WMBs return replies through either sink.
+
+With the default `sink0` and `sink1`, WMBC warns if only one sink starts
+or accepts a diagnostic. A matching diagnostic reply still counts if the
+other sink has not finished by the deadline. The next diagnostic waits
+for the pending submission to finish. When all fail, the operation fails. Explicitly
+selected sinks retain strict startup and diagnostic submission checks.
+WMBC never repeats a write or reset through another sink on failure.
+
+Group and broadcast Modbus one-shots print matching replies until interrupted.
+For unicast, the CLI exits after one matching reply.
+
 ## Selecting a Wirepas route
 
 Start with the sink receiving the WMB’s periodic reports. For a low-latency
@@ -100,6 +120,49 @@ FOTA (Note: you need a binary provided by CTHINGS.CO):
 For MQTT examples go to [wmb-controller-mqtt](https://github.com/cthings-co/wmb-controller-mqtt)
 
 
+## Polling and batches after a reconnect
+
+A running radio stack can still be waiting for a route. With the default
+timeouts, `run_periodically()` waits up to 60 seconds for an addressed
+diagnostic reply before polling a unicast WMB, after a missed poll and
+when the transmitting sink changes or its service restarts.
+This applies to diagnostics and Modbus reads (functions 1–4). The first
+diagnostic reply is also the first sample for a diagnostic poll. Modbus
+callbacks receive only Modbus answers. Normal polls use five seconds.
+If the sink disconnects, automatic read polling checks again on the next
+cycle. Pollers sharing a probe wait their turn to send a conflicting read
+so replies from older devices remain unambiguous.
+Passing an explicit `timeout` skips automatic probing. Concurrent diagnostic
+and Modbus read pollers still wait their turn. The timeout covers submission
+and the reply once the earlier command releases the route.
+
+For a batch, wait once after startup or reconnection. This example checks
+the route before reading holding register 0 on both ports.
+
+```python
+from wmbc.wmbc import WMBController
+
+async def read_both_ports(address):
+    route = dict(dst_addr=address, sink_ids=["sink0"])
+    await WMBController(cmd="diag", **route).wait_until_ready(timeout=60)
+    for port in (1, 2):
+        read = WMBController(cmd="modbus_1s", **route, target_port=port,
+                             modbus_frame=bytes.fromhex("01 03 00 00 00 01 84 0a"))
+        await read.run(quit=True, timeout=10)
+```
+
+Concurrent waits for the same node, routing options and protocol version
+in one process share an in-flight diagnostic. The first caller owns that
+probe and its deadline. Cancelling that caller interrupts the check.
+Automatic read polls try again on the next cycle. Cancelling a waiting
+caller leaves the probe running for others.
+A later call checks again. For a single unicast diagnostic,
+`run(quit=True)` also defaults to a 60-second timeout.
+If the check fails, the requested command has not been sent. A timeout
+after a write or reset has been submitted leaves its outcome unknown.
+Check the device state before repeating it. `send_command()` remains a
+direct, synchronous submission without any implicit probe or retry.
+
 ## Protocol compatibility and Open Join reset
 
 All commands use protocol v3 by default. To send diagnostics to a 3.7 or 4.5 WMB, run
@@ -144,7 +207,7 @@ Each monitor buffers the latest 256 messages. Selecting a unicast destination
 filters incoming traffic before buffering. Python exposes the overflow count
 as `CommandSink.monitor_dropped`.
 
-When a command transmits through multiple available sinks, success requires
+When diagnostics use multiple explicitly selected sinks, success requires
 a matching device reply and a successful gateway send on each transmit sink.
 WMBC reports a partial submission if a reply arrives but another send is
 still outstanding at the deadline.

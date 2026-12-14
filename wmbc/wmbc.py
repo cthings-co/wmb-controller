@@ -1,9 +1,10 @@
 import asyncio
 from concurrent.futures import Future
 from functools import cached_property, partial
-from pathlib import Path
 import logging
-from threading import Lock, Thread
+import math
+from pathlib import Path
+from threading import Event, Lock, Thread
 from time import monotonic
 from weakref import WeakSet
 
@@ -22,6 +23,9 @@ from wmbc import validate_network_reset_destination as validate_network_reset_de
 
 logging.basicConfig(level=logging.INFO)
 
+_DEFAULT_TIMEOUT = object()
+_READY_TIMEOUT = 60
+
 
 class _ExchangeTimeout(TimeoutError):
     """The reply deadline expired. A retry can wait for the route to be released."""
@@ -33,6 +37,14 @@ class _ExchangeTimeout(TimeoutError):
 
 class _RetryableSubmissionError(RuntimeError):
     """A temporary condition prevented successful gateway submission."""
+
+
+class _CommandBusy(RuntimeError):
+    """A conflicting exchange owns the route. No submission was attempted."""
+
+    def __init__(self, released):
+        super().__init__("A matching command is already pending")
+        self.released = released
 
 
 _TEMPORARY_GATEWAY_RESULTS = {
@@ -118,6 +130,7 @@ class Gateway:
         self._lock = Lock()
         self._clients = WeakSet()
         self._active = {}
+        self._probes = {}
 
     @classmethod
     def _open(cls):
@@ -181,18 +194,52 @@ class Gateway:
         # therefore cannot distinguish two v1 requests to the same node.
         cmd = client.command[1] if client.command is not None else None
         with self._lock:
-            for other, routes in self._active.items():
+            for other, (routes, released) in self._active.items():
                 same_device = (client.dst == other.dst or not _is_unicast(client.dst)
                                or not _is_unicast(other.dst))
                 same_command = other.command is not None and cmd == other.command[1]
                 if other is client or (same_device and same_command
                                        and (cmd != protocol.CMD_NETWORK_RESET or sinks & routes)):
-                    raise RuntimeError("A matching command is already pending")
-            self._active[client] = sinks
+                    raise _CommandBusy(released)
+            released = Future()
+            # The reservation is live. A cancelled waiter cannot release it.
+            released.set_running_or_notify_cancel()
+            self._active[client] = sinks, released
+            return released
 
     def release(self, client):
         with self._lock:
-            del self._active[client]
+            _, released = self._active.pop(client)
+        released.set_result(None)
+
+    async def probe(self, route, check, timeout):
+        """Share only a live check. A previous success says nothing about a new boot."""
+        owner = Future()
+        with self._lock:
+            pending = self._probes.setdefault(route, owner)
+            if pending is owner:
+                # Cancellation of a loop-local waiter must not cancel the
+                # shared future or strand a shielded wrapper on later failure.
+                owner.set_running_or_notify_cancel()
+        if pending is not owner:
+            async with asyncio.timeout(timeout):
+                return await asyncio.wrap_future(pending)
+        try:
+            try:
+                response = await check()
+            finally:
+                # Retire the probe before waking callers on other event loops.
+                with self._lock:
+                    del self._probes[route]
+        except asyncio.CancelledError:
+            owner.set_exception(_RetryableSubmissionError("Readiness probe interrupted"))
+            raise
+        except Exception as exc:
+            owner.set_exception(exc)
+            raise
+        else:
+            owner.set_result(response)
+            return response
 
 
 def _matches_rtu(request, response):
@@ -242,13 +289,17 @@ class CommandSink:
         if network_reset and sink_ids is not None and (len(sink_ids) != 1 or not sink_ids[0]):
             raise ValueError("network_reset requires one --sink-id")
         self._sink_ids = None if sink_ids is None else tuple(dict.fromkeys(sink_ids))
+        self._failed_starts = frozenset()
         if isinstance(reply_sink_ids, str):
             reply_sink_ids = (reply_sink_ids,)
         self._reply_sinks = frozenset(reply_sink_ids or ())
         if self._reply_sinks and (command is None or not all(
                 isinstance(name, str) and name for name in self._reply_sinks)):
             raise ValueError("--reply-sink-id requires a command and a nonempty sink ID")
-        self._monitor_sinks = None if self._sink_ids is None else self._reply_sinks.union(self._sink_ids)
+        monitor_ids = self._sink_ids
+        if monitor_ids is None and command is not None:
+            monitor_ids = self._default_sink_ids
+        self._monitor_sinks = None if monitor_ids is None else self._reply_sinks.union(monitor_ids)
         self._gateway = Gateway.connect(self)
 
     def start_monitoring(self):
@@ -287,16 +338,34 @@ class CommandSink:
 
     def _command_routes(self):
         sinks = self._selected()
+        # A restarted service can be used again even under the same sink ID.
+        with self._lock:
+            failed = self._failed_starts
+        if failed:
+            sinks = [s for s in sinks if (s.sink_id, s.unique_name) not in failed]
+            if self.command is not None and not sinks:
+                raise _RetryableSubmissionError("No selected transmit sink started successfully")
         if self.command and self.command[1] != protocol.CMD_DIAGNOSTICS:
             # Other selected sinks can receive the reply to this one transmission.
             return sinks[:1], self._reply_sinks.union(s.sink_id for s in sinks[1:])
         return sinks, self._reply_sinks
 
+    @staticmethod
+    def _route_key(sinks):
+        # A restarted D-Bus service can reuse the same logical sink ID.
+        return tuple((s.sink_id, s.unique_name) for s in sinks)
+
+    def transmit_route(self):
+        sinks, _ = self._command_routes()
+        return self._route_key(sinks)
+
     def _set_started(self, started):
         action = "start" if started else "stop"
         failures = []
+        failed = set()
         first_bus_error = None
-        for route in self._selected():
+        sinks = self._selected()
+        for route in sinks:
             try:
                 result = route.sink.write_config({"started": started})
             except Exception as exc:
@@ -304,10 +373,18 @@ class CommandSink:
                     first_bus_error = exc
                 failures.append(f"{route.sink_id} ({exc})")
             else:
-                if result != GatewayResultCode.GW_RES_OK:
-                    failures.append(f"{route.sink_id} ({result.name})")
+                if result == GatewayResultCode.GW_RES_OK:
+                    continue
+                failures.append(f"{route.sink_id} ({result.name})")
+            failed.add((route.sink_id, route.unique_name))
+        if started and self._sink_ids is None:
+            with self._lock:
+                self._failed_starts = frozenset(failed)
         if failures:
             message = f"Failed to {action} sinks: {', '.join(failures)}"
+            if started and self._sink_ids is None and len(failed) < len(sinks):
+                logging.warning("%s. Continuing with the other default sink.", message)
+                return
             if first_bus_error is not None:
                 raise SinkCtrlNoComms(message) from first_bus_error
             raise RuntimeError(message)
@@ -318,8 +395,9 @@ class CommandSink:
     def deinitialize_sink(self):
         self._set_started(False)
 
-    def _submit(self, payload, sinks, begin=None):
+    def _submit(self, payload, sinks, begin=None, accepted=None):
         rejections = []
+        bus_errors = []
         for route in sinks:
             try:
                 send_data = route.sink.send_data  # Proxy discovery may block.
@@ -329,15 +407,28 @@ class CommandSink:
                                    SinkController.DEFAULT_QOS, SinkController.DEFAULT_DELAY_MS,
                                    payload, self._csma_hops is not None,
                                    self._csma_hops or SinkController.MAX_HOP_LIMIT)
+            except _RetryableSubmissionError:
+                raise
             except Exception as exc:
                 if self._network_reset:
                     raise
+                if self._sink_ids is None and len(sinks) > 1:
+                    bus_errors.append((route.sink_id, exc))
+                    continue
                 raise SinkCtrlNoComms(f"Bus error: {exc}") from exc
             if result != GatewayResultCode.GW_RES_OK:
                 rejections.append((route.sink_id, result))
-        if rejections:
-            details = ", ".join(f"Sink {name} returned {result.name}" for name, result in rejections)
-            message = f"{details}. Command outcome is unknown."
+            elif accepted is not None:
+                accepted.set()
+        if rejections or bus_errors:
+            details = [f"Sink {name} returned {result.name}" for name, result in rejections]
+            details.extend(f"Sink {name} bus error: {exc}" for name, exc in bus_errors)
+            if self._sink_ids is None and len(details) < len(sinks):
+                logging.warning("%s. Another default sink accepted the diagnostic.", ", ".join(details))
+                return True
+            message = f"{', '.join(details)}. Command outcome is unknown."
+            if bus_errors:
+                raise SinkCtrlNoComms(message) from bus_errors[0][1]
             if all(result in _TEMPORARY_GATEWAY_RESULTS for _, result in rejections):
                 raise _RetryableSubmissionError(message)
             raise RuntimeError(message)
@@ -355,15 +446,17 @@ class CommandSink:
         response, _ = await self.exchange_with_release(payload, matches, timeout)
         return response
 
-    async def exchange_with_release(self, payload, matches, timeout):
+    async def exchange_with_release(self, payload, matches, timeout, *, expected_route=None):
         """Return the device reply and a future for the end of gateway submission."""
         deadline = None if timeout is None else monotonic() + timeout
         sinks, passive = self._command_routes()
+        if expected_route is not None and self._route_key(sinks) != expected_route:
+            raise _RetryableSubmissionError("Transmit route changed before submission")
         routes = passive.union(s.sink_id for s in sinks)
         loop = asyncio.get_running_loop()
         reply = loop.create_future()
         submitted = Future()
-        released = Future()
+        accepted = Event()
         stopped = False
         # A v1 reply can arrive on another selected sink during the first send.
         # Publish no receive routes until a gateway submission actually starts.
@@ -374,10 +467,12 @@ class CommandSink:
 
         def release(_):
             self._gateway.release(self)
-            released.set_result(None)
 
         def begin(sink_id):
             nonlocal sending
+            # Proxy discovery runs in this thread and may outlast a handoff.
+            if expected_route is not None and self.transmit_route() != expected_route:
+                raise _RetryableSubmissionError("Transmit route changed during discovery")
             with self._lock:
                 if stopped or (deadline is not None and monotonic() >= deadline):
                     return False
@@ -393,7 +488,7 @@ class CommandSink:
             if not submitted.set_running_or_notify_cancel():
                 return
             try:
-                complete = self._submit(payload, sinks, begin)
+                complete = self._submit(payload, sinks, begin, accepted)
             except Exception as exc:
                 submitted.set_result(exc)
                 try:
@@ -404,7 +499,7 @@ class CommandSink:
             else:
                 submitted.set_result(complete)
 
-        self._gateway.reserve(self, routes)
+        released = self._gateway.reserve(self, routes)
         try:
             # One deadline covers both D-Bus submission and the radio answer.
             # A slow synchronous gateway call must not hold up the asyncio loop
@@ -420,7 +515,7 @@ class CommandSink:
                 raise _ExchangeTimeout(released) from None
 
             # One radio reply resolves a single-route command immediately.
-            # Fanout also owes the caller a submission on every selected route.
+            # Only explicit fanout requires confirmation on every route.
             if len(sinks) > 1:
                 remaining = None if deadline is None else max(0, deadline - monotonic())
                 if not submitted.done():
@@ -428,9 +523,12 @@ class CommandSink:
                 outcome = submitted.result() if submitted.done() else False
                 if isinstance(outcome, Exception):
                     raise outcome
-                if not outcome:
+                if not outcome and (self._sink_ids is not None or not accepted.is_set()):
                     raise _ExchangeTimeout(released, "Matching reply received, but submission to all "
                                            "selected sinks was not confirmed before timeout.")
+                if not outcome:
+                    logging.warning("Diagnostic reply received. A default sink did not confirm "
+                                    "submission before the deadline.")
             return response, released
         except asyncio.CancelledError:
             if self._network_reset:
@@ -610,15 +708,60 @@ class WMBController():
             payload, _ = self._submission()
             self._client.send(payload)
 
+    async def wait_until_ready(self, timeout=_READY_TIMEOUT):
+        """Require one addressed diagnostic reply before starting a batch."""
+        if self._polling_only or not _is_unicast(self._dst_addr):
+            raise ValueError("Readiness requires a unicast command destination")
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("Readiness timeout must be positive and finite")
+
+        sinks, passive = self._client._command_routes()
+        ids = tuple(s.sink_id for s in sinks)
+        version = self._mbproto.protocol_version
+        hops = self._client._csma_hops
+        transmit = self._client._route_key(sinks)
+        automatic_diag = self._cmd_type == "diag" and self._sink_ids is None
+        route = (self._dst_addr, transmit, passive, version, hops, automatic_diag)
+
+        async def check():
+            # Keep implicit diagnostics best-effort. A probe for a Modbus
+            # command must use the exact sink that will submit the request.
+            probe = self if automatic_diag else WMBController(
+                cmd="diag", dst_addr=self._dst_addr, sink_ids=ids,
+                reply_sink_ids=passive, protocol_version=version, csma_hops=hops)
+            deadline = monotonic() + timeout
+            reply, released = await probe._client.exchange_with_release(
+                probe._payload_coded, probe._matches_reply, timeout, expected_route=transmit)
+            # A fast reply can precede the end of the synchronous D-Bus call.
+            # Do not let the next diagnostic collide with that reservation.
+            if not released.done() and not (automatic_diag and len(sinks) > 1):
+                try:
+                    async with asyncio.timeout(max(0, deadline - monotonic())):
+                        await asyncio.shield(asyncio.wrap_future(released))
+                except TimeoutError:
+                    raise _ExchangeTimeout(released, "Diagnostic submission is still pending") from None
+            _, _, message = probe._mbproto.decode_response(reply.payload)
+            if not message.payload.payload_answer_frame.HasField("diagnostics_ans_frame"):
+                raise RuntimeError("Expected a diagnostic response before sending commands")
+            return reply
+
+        reply = await self._client._gateway.probe(route, check, timeout)
+        if self._client.transmit_route() != transmit:
+            raise _RetryableSubmissionError("Transmit route changed during the readiness check")
+        return reply
+
     def initialize_sink(self):
         self._start_sinks()
 
     def deinitialize_sink(self):
         self._stop_sinks()
 
-    async def run(self, quit=False, timeout=10):
+    async def run(self, quit=False, timeout=_DEFAULT_TIMEOUT):
+        if timeout is _DEFAULT_TIMEOUT:
+            timeout = _READY_TIMEOUT if self._cmd_type == "diag" and _is_unicast(self._dst_addr) else 10
         correlated = self._cmd_type == "modbus_1s" and self._mbproto.protocol_version == 3
-        if correlated or self._cmd_type == "network_reset" or (quit and not self._polling_only):
+        if ((correlated and _is_unicast(self._dst_addr)) or self._cmd_type == "network_reset"
+                or (quit and not self._polling_only)):
             payload, matches = self._submission()
             reply = await self._client.exchange(payload, matches, timeout)
             self._mbproto.print_decoded_msg(reply.payload)
@@ -630,15 +773,19 @@ class WMBController():
             if self._cmd_type == "diag" and not answer.HasField("diagnostics_ans_frame"):
                 raise RuntimeError("Expected a diagnostic response from the WMB")
             return
+        matches = None
         if not self._polling_only:
             self._client.start_monitoring()
         try:
             if not self._polling_only:
-                await asyncio.to_thread(self.send_command)
+                payload, matches = self._submission()
+                await asyncio.to_thread(self._client.send, payload)
             if not quit:
                 logging.info("Entering infinite polling, press Ctrl+C to exit")
             while True:
                 response = await self._client.async_receive()
+                if self._cmd_type == "modbus_1s" and not matches(response.payload):
+                    continue
                 logging.info(f"Got message from: {response.src}")
                 self._mbproto.print_decoded_msg(response.payload)
                 if quit:
@@ -647,19 +794,48 @@ class WMBController():
             if not self._polling_only:
                 self._client.stop_monitoring()
 
-    async def run_periodically(self, period=10, timeout=5, _callback=None, callback_args=None, print_default=False):
+    async def run_periodically(self, period=10, timeout=_DEFAULT_TIMEOUT, _callback=None,
+                               callback_args=None, print_default=False):
         if self._cmd_type is None:
             raise ValueError("Command not defined!")
         if self._cmd_type == "network_reset":
             raise ValueError("network_reset must be sent once")
         if not 0 < period < float("inf"):
             raise ValueError("Polling period must be positive and finite")
+        # An explicit timeout retains the caller's existing polling policy.
+        modbus_read = (self._cmd_type == "modbus_1s" and len(self._modbus_frame) >= 2
+                       and self._modbus_frame[1] in (1, 2, 3, 4))
+        check_route = (timeout is _DEFAULT_TIMEOUT and _is_unicast(self._dst_addr)
+                       and (self._cmd_type == "diag" or modbus_read))
+        if timeout is _DEFAULT_TIMEOUT:
+            timeout = 5
+        ready_route = None
         logging.info("Entering periodical command send with polling, press Ctrl+C to exit")
         while True:
             try:
-                payload, matches = self._submission()
-                response, released = await self._client.exchange_with_release(payload, matches, timeout)
-            except (asyncio.TimeoutError, _RetryableSubmissionError) as exc:
+                route = self._client.transmit_route() if check_route else None
+                released = None
+                probing = route != ready_route
+                if probing:
+                    response = await self.wait_until_ready()
+                    ready_route = route
+                if not probing or self._cmd_type != "diag":
+                    payload, matches = self._submission()
+                    response, released = await self._client.exchange_with_release(
+                        payload, matches, timeout, expected_route=route)
+            except _CommandBusy as exc:
+                if self._cmd_type != "diag" and not modbus_read:
+                    raise
+                # Reservation failed before submission. Explicit timeouts
+                # apply to each exchange once the route becomes available.
+                await asyncio.shield(asyncio.wrap_future(exc.released))
+                continue
+            except (asyncio.TimeoutError, _RetryableSubmissionError, SinkCtrlNoComms) as exc:
+                # The service can disappear during D-Bus lookup or submission.
+                # Only automatic, read-only polls may recover from that ambiguity.
+                if isinstance(exc, SinkCtrlNoComms) and not check_route:
+                    raise
+                ready_route = None
                 logging.warning("%s", str(exc) or "No response from the device!")
                 await asyncio.sleep(period)
                 if isinstance(exc, _ExchangeTimeout):
@@ -676,4 +852,5 @@ class WMBController():
                 logging.info(f"Got message from: {response.src}")
                 self._mbproto.print_decoded_msg(response.payload, decode_modbus_frame=False)
             await asyncio.sleep(period)
-            await asyncio.shield(asyncio.wrap_future(released))
+            if released is not None:
+                await asyncio.shield(asyncio.wrap_future(released))
