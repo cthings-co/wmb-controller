@@ -15,6 +15,7 @@ from wsctrl.exceptions import SinkCtrlNoComms
 from wsctrl.sink_ctrl import Nbor, SinkController, WirepasResponse
 from mbproto import mb_protocol_answers_pb2 as answers, mb_protocol_pb2 as protocol
 from mbproto.mb_protocol_iface import MBProto
+from wmbc.routing import validate_csma_route
 from wmbc import _is_unicast, DEFAULT_PROTOCOL_VERSION, validate_command_destination
 from wmbc import validate_network_reset_destination as validate_network_reset_destination
 
@@ -222,7 +223,7 @@ class CommandSink:
     _default_sink_ids = ("sink0", "sink1")
 
     def __init__(self, dst, src_ep=1, dst_ep=1, *, command=None, network_reset=False,
-                 sink_ids=None, reply_sink_ids=None, pm=False):
+                 sink_ids=None, reply_sink_ids=None, pm=False, csma_hops=None):
         self.dst = dst
         self.src_ep = src_ep
         self.dst_ep = dst_ep
@@ -236,6 +237,8 @@ class CommandSink:
             self.start_monitoring()
         if sink_ids is not None:
             sink_ids = (sink_ids,) if isinstance(sink_ids, str) else tuple(sink_ids)
+        validate_csma_route(csma_hops, dst, sink_ids, monitor=pm)
+        self._csma_hops = csma_hops
         if network_reset and sink_ids is not None and (len(sink_ids) != 1 or not sink_ids[0]):
             raise ValueError("network_reset requires one --sink-id")
         self._sink_ids = None if sink_ids is None else tuple(dict.fromkeys(sink_ids))
@@ -324,7 +327,8 @@ class CommandSink:
                     return False
                 result = send_data(self.dst, self.src_ep, self.dst_ep,
                                    SinkController.DEFAULT_QOS, SinkController.DEFAULT_DELAY_MS,
-                                   payload, False, SinkController.MAX_HOP_LIMIT)
+                                   payload, self._csma_hops is not None,
+                                   self._csma_hops or SinkController.MAX_HOP_LIMIT)
             except Exception as exc:
                 if self._network_reset:
                     raise
@@ -502,6 +506,8 @@ class WMBController():
 
         self._mbproto = MBProto(protocol_version=kwargs.get("protocol_version", DEFAULT_PROTOCOL_VERSION))
         if self._polling_only:
+            if kwargs.get("csma_hops") is not None:
+                raise ValueError("--csma-hops requires a command")
             if reply_sink_ids:
                 raise ValueError("--reply-sink-id requires a command")
             self._client = CommandSink(self._dst_addr, pm=True, sink_ids=self._sink_ids)
@@ -559,7 +565,7 @@ class WMBController():
         self._client = CommandSink(self._dst_addr, self.MB_PROTO_SRC_EP,
                                    self.MB_PROTO_DST_EP, sink_ids=self._sink_ids,
                                    reply_sink_ids=reply_sink_ids, command=(self._mbproto.protocol_version, self._request_cmd),
-                                   network_reset=self._cmd_type == "network_reset")
+                                   network_reset=self._cmd_type == "network_reset", csma_hops=kwargs.get("csma_hops"))
 
     def _submission(self):
         if self._cmd_type != "modbus_1s":

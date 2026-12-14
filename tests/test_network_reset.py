@@ -2,6 +2,7 @@
 import asyncio
 from collections import namedtuple
 from enum import Enum
+from io import StringIO
 import importlib
 import sys
 from tempfile import NamedTemporaryFile
@@ -33,6 +34,7 @@ class FakeBus:
         self.routes = []
         self.started = set()
         self.config_results = {}
+        self.expected_routing = (False, 15)
         self.gateway_result = GatewayResult.GW_RES_OK
         self.inject = None
 
@@ -54,7 +56,7 @@ class FakeBus:
         return result
 
     def gateway_send(self, name, dst, src_ep, dst_ep, qos, delay, payload, unack, hop_limit):
-        assert (dst, src_ep, dst_ep, qos, delay, unack, hop_limit) == (22, 77, 66, 0, 0, False, 15)
+        assert (dst, src_ep, dst_ep, qos, delay, unack, hop_limit) == (22, 77, 66, 0, 0, *self.expected_routing)
         self.sent.append(payload)
         self.routes.append(name)
         if self.inject:
@@ -74,6 +76,7 @@ with patch.dict(sys.modules, {'wirepas_mesh_messaging': types.SimpleNamespace(Ga
                               'wsctrl': types.ModuleType('wsctrl'),
                               'wsctrl.sink_ctrl': sink_module}):
     controller = importlib.import_module('wmbc.wmbc')
+    cli = importlib.import_module('wmbc.__main__')
 
 
 class FakeGateway(FakeBus, controller.Gateway):
@@ -87,6 +90,26 @@ class NetworkResetTests(unittest.TestCase):
         self.enterContext(patch.object(controller.Gateway, "_instance", None))
         self.enterContext(patch.object(controller.Gateway, "_open", side_effect=FakeGateway))
         self.enterContext(patch.dict(sys.modules, {"wmbc.wmbc": controller}))
+
+    def test_csma_route_transmits_once_only_on_selected_sink(self):
+        for command in ("diag", "network_reset"):
+            client = controller.WMBController(cmd=command, dst_addr=22, csma_hops=2,
+                                              sink_ids="custom", reply_sink_ids=["other"])
+            gateway = client._client._gateway
+            gateway.available = ("other", "custom")
+            gateway.expected_routing = (True, 2)
+            gateway.routes.clear()
+            client.send_command()
+            self.assertEqual(gateway.routes, ["custom"])
+
+    def test_csma_rejects_unbounded_or_ambiguous_routes(self):
+        for override in ({"csma_hops": 0}, {"csma_hops": 16}, {"csma_hops": True},
+                         {"csma_hops": 1.5}, {"sink_ids": None}, {"sink_ids": ["  "]},
+                         {"sink_ids": ["custom", "other"]}, {"dst_addr": 0xffffffff}, {"cmd": None}):
+            with self.subTest(override=override), self.assertRaisesRegex(ValueError, "csma-hops"):
+                controller.WMBController(**(dict(cmd="diag", dst_addr=22, sink_ids=["custom"],
+                                                 csma_hops=2) | override))
+        self.assertIsNone(controller.Gateway._instance)
 
     def test_default_network_reset_and_endpoints(self):
         client = controller.WMBController(cmd='network_reset', dst_addr=22)
@@ -367,6 +390,44 @@ class NetworkResetTests(unittest.TestCase):
                     asyncio.run(client.run_periodically(period=period))
             exchange.assert_not_awaited()
 
+    def test_coil_example_finishes_after_one_legacy_reply(self):
+        example = importlib.import_module("examples.zephyr_rtu_server")
+        for version in (1, 2, 3):
+            gateway = FakeGateway()
+            args = ["example", "--dst-addr", "22", "--sink-id", "custom", "--target-port", "1",
+                    "--led-num", "1", "--led-val", "1", "--protocol-version", str(version)]
+            codec = MBProto()
+
+            def reply():
+                request = codec.decode_response(gateway.sent[-1])[2]
+                cmd = request.payload.payload_cmd_frame.modbus_one_shot_frame
+                msg = protocol.MbMessage(header=0x47, version=1, cmd=protocol.CMD_MODBUS_ONE_SHOT)
+                data = msg.payload.payload_answer_frame.modbus_response_frame
+                data.modbus_port = cmd.modbus_port
+                data.modbus_frame = cmd.modbus_frame  # A successful FC05 echoes the request.
+                payload = codec._add_crc(msg.SerializeToString())
+                gateway.on_data_received("custom", 0, 22, 1, 66, 77, 0, 0, 1, payload)
+
+            gateway.inject = reply
+            with (self.subTest(version=version), patch.object(sys, "argv", args),
+                  patch.object(controller.Gateway, "_instance", gateway)):
+                asyncio.run(asyncio.wait_for(example.main(), 1))
+                self.assertEqual(len(gateway.sent), 1)
+                self.assertEqual(codec.decode_response(gateway.sent[0])[2].version, version)
+
+    def test_polling_examples_reject_invalid_period_before_opening_gateway(self):
+        for name in ("diagnostic", "le_01mq", "inferrix_win_io_4aim"):
+            example = importlib.import_module(f"examples.{name}")
+            for period in ("0", "-1"):
+                with (self.subTest(example=name, period=period),
+                      patch.object(sys, "argv", [name, "--period", period]),
+                      patch("sys.stderr", new_callable=StringIO) as stderr):
+                    with self.assertRaises(SystemExit) as exc:
+                        asyncio.run(example.main())
+                    self.assertEqual(exc.exception.code, 2)
+                    self.assertIn("--period must be positive", stderr.getvalue())
+        self.assertIsNone(controller.Gateway._instance)
+
     def test_single_route_diagnostics_submission(self):
         async def exercise():
             client = controller.WMBController(cmd="diag", dst_addr=22, sink_ids=["custom"])
@@ -433,6 +494,15 @@ class NetworkResetTests(unittest.TestCase):
             self.assertIsNone(sink._pending)
         asyncio.run(exercise())
 
+    def test_invalid_cli_command_arguments_do_not_contact_a_sink(self):
+        for args in (["--cmd", "port_cfg", "--target-port", "1"],
+                     ["--cmd", "modbus_p", "--target-port", "2", "--modbus-file", "/missing/rtu"]):
+            with (self.subTest(args=args), patch.object(sys, "argv", ["wmbc", *args]),
+                  patch("sys.stderr"), self.assertRaises(SystemExit) as caught):
+                asyncio.run(cli.main())
+            self.assertIn(caught.exception.code, (1, 2))
+            self.assertIsNone(controller.Gateway._instance)
+
     def test_periodic_validates_before_traffic_and_preserves_wire_format(self):
         args = dict(cmd="modbus_p", dst_addr=22, target_port=1,
                     modbus_frame=bytes.fromhex("010300000001840a"))
@@ -483,6 +553,32 @@ class NetworkResetTests(unittest.TestCase):
                 c.send_command()
                 self.assertEqual(gateway.routes, [expected])
                 gateway.routes.clear()
+
+    def test_oneshot_cli_reports_rejection_on_other_selected_sink(self):
+        gateway = FakeGateway()
+        gateway.available = ("sink0", "sink1")
+        codec = MBProto()
+
+        def reply():
+            request = codec.decode_response(gateway.sent[-1])[2]
+            msg = protocol.MbMessage(header=request.header, version=request.version, cmd=request.cmd,
+                                     request_id=request.request_id)
+            msg.payload.payload_answer_frame.ack_frame.acknowladge = answers.ACKNOWLADGE_NACK
+            gateway.on_data_received("sink1", 0, 22, 208, 66, 77, 0, 0, 1, codec._add_crc(msg.SerializeToString()))
+
+        gateway.inject = reply
+        with NamedTemporaryFile() as frame:
+            frame.write(bytes.fromhex("010300000001840a"))
+            frame.flush()
+            args = ["wmbc", "--cmd", "modbus_1s", "--dst-addr", "22", "--target-port", "1",
+                    "--modbus-file", frame.name]
+            with (patch.object(controller.Gateway, "_instance", gateway), patch.object(sys, "argv", args),
+                  patch("sys.stderr", new_callable=StringIO) as stderr, self.assertRaises(SystemExit) as error):
+                asyncio.run(cli.main())
+        self.assertEqual(error.exception.code, 1)
+        self.assertIn("Device rejected modbus_1s", stderr.getvalue())
+        self.assertEqual(gateway.started, {"sink0", "sink1"})
+        self.assertEqual(gateway.routes, ["sink0"])
 
     def test_monitor_filters_before_buffering_and_reports_overflow(self):
         async def exercise():
@@ -746,6 +842,73 @@ class NetworkResetTests(unittest.TestCase):
 
         asyncio.run(exercise(False))
         asyncio.run(exercise(True))
+
+    def test_cli_rejects_missing_or_invalid_reset_destination(self):
+        for extra in ([], ['--dst-addr', '4294967296'],
+                      ['--dst-addr', '22', '--protocol-version', '1']):
+            with patch.object(sys, 'argv', ['wmbc', '--cmd', 'network_reset'] + extra):
+                with patch('sys.stderr'), self.assertRaises(SystemExit) as error:
+                    asyncio.run(cli.main())
+                self.assertEqual(error.exception.code, 2)
+        self.assertIsNone(controller.Gateway._instance)
+
+    def test_cli_rejects_out_of_range_diagnostic_destination(self):
+        argv = ["wmbc", "--cmd", "diag", "--dst-addr", "4294967318"]
+        with patch.object(sys, "argv", argv), patch("sys.stderr", new_callable=StringIO) as stderr:
+            with self.assertRaises(SystemExit) as error:
+                asyncio.run(cli.main())
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn("--dst-addr", stderr.getvalue())
+        self.assertIsNone(controller.Gateway._instance)
+
+    def test_cli_stops_before_transmitting_when_sink_start_fails(self):
+        gateway = FakeGateway()
+        argv = ["wmbc", "--cmd", "diag", "--dst-addr", "22", "--sink-id", "custom"]
+        failures = [GatewayResult.GW_RES_INVALID_SINK_STATE, OSError("bus disconnected")]
+        with (patch.object(controller.Gateway, "_instance", gateway),
+              patch.object(sys, "argv", argv), patch.object(controller.WMBController, "run") as run,
+              patch.object(gateway, "write_config", side_effect=failures)):
+            for reason in ("GW_RES_INVALID_SINK_STATE", "bus disconnected"):
+                with self.subTest(reason=reason), patch("sys.stderr", new_callable=StringIO) as stderr:
+                    with self.assertRaises(SystemExit) as error:
+                        asyncio.run(cli.main())
+                    self.assertEqual(error.exception.code, 1)
+                    self.assertIn("custom", stderr.getvalue())
+                    self.assertIn(reason, stderr.getvalue())
+        run.assert_not_awaited()
+        self.assertFalse(gateway.sent)
+
+    def test_cli_forwards_command_and_version(self):
+        calls = []
+
+        class CLIController:
+            def __init__(self, **kwargs):
+                calls.append(kwargs)
+
+            def initialize_sink(self):
+                pass
+
+            async def run(self, quit=False):
+                calls[-1]["quit"] = quit
+
+        with patch.object(controller, 'WMBController', CLIController):
+            with patch.object(sys, 'argv', ['wmbc', '--dst-addr', '22', '--cmd',
+                                           'network_reset', '--sink-id', 'bench', '--reply-sink-id', 'second',
+                                           '--csma-hops', '2']):
+                asyncio.run(cli.main())
+            with patch.object(sys, 'argv', ['wmbc', '--cmd', 'diag',
+                                           '--protocol-version', '1']):
+                asyncio.run(cli.main())
+        self.assertTrue(all(call["quit"] for call in calls))
+        self.assertEqual(calls[0]['protocol_version'], 3)
+        self.assertEqual(calls[0]['cmd'], 'network_reset')
+        self.assertEqual(calls[0]['sink_ids'], ['bench'])
+        self.assertEqual(calls[0]['csma_hops'], 2)
+        self.assertIsNone(calls[1]['csma_hops'])
+        self.assertEqual(calls[0]['reply_sink_ids'], ['second'])
+        self.assertEqual(calls[0]['dst_addr'], 22)
+        self.assertEqual(calls[1]['protocol_version'], 1)
+        self.assertEqual(calls[1]['dst_addr'], 21)
 
 
 if __name__ == '__main__':
