@@ -16,7 +16,10 @@ async def main():
         type=int,
         help='Destination node address (required for network_reset; other commands default to 21; omit to monitor all nodes)'
     )
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--reports', choices=['sniffer', 'periodic'],
+                      help='Listen passively on the selected report endpoints')
+    mode.add_argument(
         '--cmd',
         required=False,
         type=str,
@@ -95,7 +98,8 @@ async def main():
 
     try:
         WMBC = WMBController(**args_dict)
-        WMBC.initialize_sink()
+        if args.reports is None:
+            WMBC.initialize_sink()
         await WMBC.run(quit=args.cmd is not None and _is_unicast(args.dst_addr))
     except (ValueError, RuntimeError, OSError, SinkCtrlNoComms) as error:
         parser.exit(1, f"{error}\n")
