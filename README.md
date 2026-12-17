@@ -85,6 +85,26 @@ On legacy protocol versions, delayed replies can also be ambiguous over Wirepas.
 
 For more details about your commercial deployment please reach out: [support.cthings.co](https://cthings.atlassian.net/servicedesk/customer/portals)
 
+### Sniffer and periodic reports
+
+These commands listen on running sinks without starting the stack or sending traffic.
+
+```sh
+python -m wmbc --reports sniffer --dst-addr 21 --target-port 2
+python -m wmbc --reports periodic --dst-addr 22
+```
+
+Omit `--target-port` to see both ports, or `--dst-addr` to see all WMBs.
+Use `--sink-id sink0 --sink-id sink1` to select sinks on the same mesh.
+The default is all local sinks. A sniffer sends raw requests and replies on
+78 → 67. Each line shows the port, hex bytes and Modbus CRC status, including
+short or damaged frames. Periodic readings on 66 → 77 include the slot number.
+
+Listening leaves the WMB in its current mode. To switch modes, send
+`--cmd dev_mode --dev-mode 1` to the intended node for sniffer mode or
+`--cmd dev_mode --dev-mode 0` for master mode. After acknowledgement,
+use `--cmd reset` on that node to reboot it. `network_reset` clears the radio network.
+
 ### Raw Modbus commands
 
 Save the complete binary RTU request, including its CRC. For example, read one

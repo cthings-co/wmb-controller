@@ -533,9 +533,57 @@ class NetworkResetTests(unittest.TestCase):
             self.assertIsNone(sink._pending)
         asyncio.run(exercise())
 
+    def test_passive_reports_filter_routes_versions_and_ports(self):
+        async def run(report):
+            monitor = controller.WMBController(reports=report, target_port=2, dst_addr=22, sink_ids=["left"])
+            sink = monitor._client
+            gateway = sink._gateway
+            sniffer = report == "sniffer"
+            endpoints = (78, 67) if sniffer else (66, 77)
+            command = protocol.CMD_MODBUS_ONE_SHOT if sniffer else protocol.CMD_MODBUS_PERIODICAL
+
+            def inject(version=3, port=2, slot=0 if sniffer else 64, req=0, source=22,
+                       pair=endpoints, route="left", raw="010300000001840a", corrupt=False):
+                msg = protocol.MbMessage(header=0x47, version=version, cmd=command, request_id=req)
+                data = msg.payload.payload_answer_frame.modbus_response_frame
+                data.modbus_port, data.configuration_index = port, slot
+                data.modbus_frame = bytes.fromhex(raw)
+                payload = monitor._mbproto._add_crc(msg.SerializeToString())
+                gateway.on_data_received(route, 0, source, 1, *pair, 0, 0, 1, payload[:-1] if corrupt else payload)
+
+            inject(pair=(66, 77) if sniffer else (78, 67))
+            inject(source=23)
+            inject(route="other")
+            self.assertTrue(sink._monitor.empty())
+            inject(version=0)
+            inject(port=1)
+            inject(slot=1 if sniffer else 0)
+            inject(req=42)
+            inject(corrupt=True)
+            for version in (1, 2, 3, 4):
+                inject(version=version)
+                with self.assertLogs(level="INFO") as logs:
+                    await asyncio.wait_for(monitor.run(quit=True), 1)
+                self.assertIn("01 03 00 00 00 01 84 0a", logs.output[-1])
+                self.assertIn("CRC ok" if sniffer else "slot 64", logs.output[-1])
+                self.assertTrue(sink._monitor.empty())
+            if sniffer:
+                for raw, status in (("0103000000018400", "bad"), ("01", "short")):
+                    inject(raw=raw)
+                    with self.assertLogs(level="INFO") as logs:
+                        await asyncio.wait_for(monitor.run(quit=True), 1)
+                    self.assertIn("CRC " + status, logs.output[-1])
+            self.assertFalse(gateway.sent)
+            self.assertFalse(gateway.started)
+
+        for report in ("sniffer", "periodic"):
+            asyncio.run(run(report))
+
     def test_invalid_cli_command_arguments_do_not_contact_a_sink(self):
         for args in (["--cmd", "port_cfg", "--target-port", "1"],
-                     ["--cmd", "modbus_p", "--target-port", "2", "--modbus-file", "/missing/rtu"]):
+                     ["--cmd", "modbus_p", "--target-port", "2", "--modbus-file", "/missing/rtu"],
+                     ["--cmd", "diag", "--reports", "sniffer"],
+                     ["--reports", "sniffer", "--dst-addr", "0"]):
             with (self.subTest(args=args), patch.object(sys, "argv", ["wmbc", *args]),
                   patch("sys.stderr"), self.assertRaises(SystemExit) as caught):
                 asyncio.run(cli.main())

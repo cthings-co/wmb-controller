@@ -583,6 +583,8 @@ class WMBController():
 
     MB_PROTO_SRC_EP = 77
     MB_PROTO_DST_EP = 66
+    SNIFFER_SRC_EP = 78
+    SNIFFER_DST_EP = 67
 
     def __init__(self, **kwargs):
 
@@ -601,6 +603,14 @@ class WMBController():
         self._modbus_interval = kwargs.get("modbus_interval")
         self._modbus_cfg_idx = kwargs.get("modbus_cfg_idx")
         self._polling_only = self._cmd_type is None
+        self._reports = kwargs.get("reports")
+        if self._reports is not None:
+            if not self._polling_only or self._reports not in ("sniffer", "periodic"):
+                raise ValueError("Select either a command or a report type")
+            if self._dst_addr is not None and not _is_unicast(self._dst_addr):
+                raise ValueError("Select a unicast report source or omit --dst-addr")
+            if self._target_port not in (None, 1, 2):
+                raise ValueError("Invalid Modbus port")
 
         self._mbproto = MBProto(protocol_version=kwargs.get("protocol_version", DEFAULT_PROTOCOL_VERSION))
         if self._polling_only:
@@ -608,7 +618,14 @@ class WMBController():
                 raise ValueError("--csma-hops requires a command")
             if reply_sink_ids:
                 raise ValueError("--reply-sink-id requires a command")
-            self._client = CommandSink(self._dst_addr, pm=True, sink_ids=self._sink_ids)
+            if self._reports is None:
+                self._client = CommandSink(self._dst_addr, pm=True, sink_ids=self._sink_ids)
+            else:
+                # Match the reverse endpoint pair before buffering high-rate traffic.
+                endpoints = ((self.SNIFFER_DST_EP, self.SNIFFER_SRC_EP) if self._reports == "sniffer"
+                             else (self.MB_PROTO_SRC_EP, self.MB_PROTO_DST_EP))
+                self._client = CommandSink(self._dst_addr, *endpoints, sink_ids=self._sink_ids)
+                self._client.start_monitoring()
             return
 
         if self._cmd_type == "reset":
@@ -756,6 +773,30 @@ class WMBController():
     def deinitialize_sink(self):
         self._stop_sinks()
 
+    def _show_report(self, response):
+        valid, _, message = self._mbproto.decode_response(response.payload)
+        sniffer = self._reports == "sniffer"
+        command = protocol.CMD_MODBUS_ONE_SHOT if sniffer else protocol.CMD_MODBUS_PERIODICAL
+        if (not valid or message.header != self._mbproto.PROTOCOL_HEADER or not message.version
+                or message.cmd != command or message.request_id):
+            return False
+        answer = message.payload.payload_answer_frame
+        if not answer.HasField("modbus_response_frame"):
+            return False
+        data = answer.modbus_response_frame
+        port, slot, frame = data.modbus_port, data.configuration_index, data.modbus_frame
+        if (port not in (1, 2) or self._target_port not in (None, port)
+                or not 1 <= len(frame) <= 256 or not (slot == 0 if sniffer else 1 <= slot <= 64)):
+            return False
+        if sniffer:
+            crc = "short"
+            if len(frame) >= 4:
+                crc = "ok" if Crc16Modbus.calc(frame[:-2]) == int.from_bytes(frame[-2:], "little") else "bad"
+            logging.info("Node %d sniffer port %d: %s (CRC %s)", response.src, port, frame.hex(" "), crc)
+        else:
+            logging.info("Node %d periodic port %d slot %d: %s", response.src, port, slot, frame.hex(" "))
+        return True
+
     async def run(self, quit=False, timeout=_DEFAULT_TIMEOUT):
         if timeout is _DEFAULT_TIMEOUT:
             timeout = _READY_TIMEOUT if self._cmd_type == "diag" and _is_unicast(self._dst_addr) else 10
@@ -786,8 +827,14 @@ class WMBController():
                 response = await self._client.async_receive()
                 if self._cmd_type == "modbus_1s" and not matches(response.payload):
                     continue
-                logging.info(f"Got message from: {response.src}")
-                self._mbproto.print_decoded_msg(response.payload)
+                if self._reports is not None:
+                    if not self._show_report(response):
+                        continue
+                else:
+                    logging.info(f"Got message from: {response.src}")
+                    # Captures also contain RTU requests and truncated frames.
+                    raw = (response.src_ep, response.dst_ep) == (self.SNIFFER_SRC_EP, self.SNIFFER_DST_EP)
+                    self._mbproto.print_decoded_msg(response.payload, decode_modbus_frame=not raw)
                 if quit:
                     return
         finally:
